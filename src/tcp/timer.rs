@@ -78,9 +78,11 @@ impl TCPTimer {
     async fn run(mut self) {
         debug!("starting TCP timer service");
 
-        let mut int = tokio::time::interval(Duration::from_millis(CLOCK_GRANULARITY));
-        int.tick().await;
+        let mut interval = tokio::time::interval(Duration::from_millis(CLOCK_GRANULARITY));
+        interval.tick().await; // first tick returns immediately
         loop {
+            // WARNING: there might be a race condition here
+            // where a timer fires for a socket that just wanted to update it
             tokio::select! {biased;
                 msg = self.rcv.recv() => {
                     if let Some(msg) = msg {
@@ -89,7 +91,7 @@ impl TCPTimer {
                         break
                     }
                 }
-                _ = int.tick() => {
+                _ = interval.tick() => {
                     self.handle_tick().await;
                 }
             }
@@ -126,7 +128,10 @@ impl TCPTimer {
             }
             TCPTimerMessage::RegisterSocket { resp } => {
                 let handler = self.register_socket();
-                resp.send(handler);
+                let key = handler.socket_key;
+                if resp.send(handler).is_err() {
+                    self.remove_socket(key);
+                };
             }
             TCPTimerMessage::RemoveSocket { socket_key } => {
                 self.remove_socket(socket_key);
@@ -261,6 +266,16 @@ impl TCPTimerCBHandle {
             .send(TCPTimerMessage::RemoveTimer {
                 socket_key: self.socket_key,
                 kind,
+            })
+            .await
+            .expect("if this send fails the timer worker is down which is BIG trouble");
+    }
+
+    pub async fn remove_socket(&self) {
+        self.sender
+            .sender
+            .send(TCPTimerMessage::RemoveSocket {
+                socket_key: self.socket_key,
             })
             .await
             .expect("if this send fails the timer worker is down which is BIG trouble");

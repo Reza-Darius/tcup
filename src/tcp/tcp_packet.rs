@@ -184,6 +184,13 @@ impl TCPPayload {
         TCPPayload { data, offset }
     }
 
+    pub fn from_payload(data: &[u8], offset: usize) -> Self {
+        let mut buf = Vec::with_capacity(offset + data.len());
+        buf.resize(offset, 0);
+        buf.extend_from_slice(data);
+        TCPPayload { data: buf, offset }
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.data[self.offset..]
     }

@@ -32,7 +32,7 @@ pub async fn seg_handler(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
     // in synchronized states we can handle step 1 (seq check), step 2 (rst check) and step 3 (ack check)
     // right here
     if skcb.is_synchronized() {
-        if !skcb.check_seq() {
+        if !skcb.check_acceptable_seq() {
             if !hdr.is_rst() {
                 skcb.send_ack().await?;
             }
@@ -254,7 +254,6 @@ async fn syn_received(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
             skcb.tcb.snd_mss = mss;
         }
         skcb.tcb.cwnd = (INITIAL_CWND_FACTOR as u16 * skcb.tcb.snd_mss) as u32;
-        skcb.tcb.ssthresh = u16::MAX as u32;
 
         skcb.change_state(TCPState::Established);
 
@@ -292,7 +291,7 @@ async fn syn_sent(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
     let seg_hdr = seg.hdr();
     let mut ack_ok = false;
 
-    if seg_hdr.is_ack() || skcb.check_ack() {
+    if seg_hdr.is_ack() || skcb.check_acceptable_ack() {
         if seq_lte(skcb.tcb.seg_ack, skcb.tcb.iss) || seq_gt(skcb.tcb.seg_ack, skcb.tcb.snd_nxt) {
             if !seg_hdr.is_rst() {
                 skcb.send_rst().await?;
@@ -321,7 +320,6 @@ async fn syn_sent(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
             skcb.tcb.snd_mss = mss;
         }
         skcb.tcb.cwnd = (INITIAL_CWND_FACTOR as u16 * skcb.tcb.snd_mss) as u32;
-        skcb.tcb.ssthresh = u16::MAX as u32;
 
         if ack_ok {
             skcb.tcb.snd_una = skcb.tcb.seg_ack;
@@ -382,8 +380,6 @@ async fn finwait1(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
 
     match data_accepted {
         AcceptResult::Fin => {
-            skcb.tcb.rcv_nxt = skcb.tcb.rcv_nxt.wrapping_add(1);
-
             if sent_fin_accepted {
                 // we accepted a fin, and our fin was accepted
                 skcb.change_state(TCPState::TimeWait);
@@ -417,7 +413,6 @@ async fn finwait2(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
     let accepted = accept_data(skcb, &seg_hdr, seg_payload);
 
     if matches!(accepted, AcceptResult::Fin) {
-        skcb.tcb.rcv_nxt = skcb.tcb.rcv_nxt.wrapping_add(1);
         skcb.change_state(TCPState::TimeWait);
         skcb.start_time_wait().await;
     }
@@ -447,11 +442,15 @@ async fn close_wait(skcb: &mut SKCB, _: Packet<TCP>) -> Result<()> {
 
     check_ack(skcb).await?;
 
-    if skcb.snd_buf.is_empty() {
-        skcb.send_fin().await?;
+    // OPTIMIZE: some way to attach the fin to the last segment instead of a standalone segment
+    // would be better
+    if skcb.snd_buf.is_empty() && skcb.tcb.snd_una == skcb.tcb.snd_nxt {
+        skcb.send_fin_ack().await?;
         skcb.change_state(TCPState::LastAck);
+    } else {
+        // try to empty send buffer
+        skcb.try_send_data().await?;
     }
-    // TODO: we need some sort of "send data" routine here
     Ok(())
 }
 
@@ -461,9 +460,8 @@ async fn close_wait(skcb: &mut SKCB, _: Packet<TCP>) -> Result<()> {
 async fn last_ack(skcb: &mut SKCB, _: Packet<TCP>) -> Result<()> {
     // TODO: handle inc ACKs, sender is done sending
     // TODO: account for sent FIN flag
-
     // waiting for our FIN to be ACKed before closing
-    if skcb.check_ack() {
+    if skcb.check_acceptable_ack() {
         skcb.change_state(TCPState::Closed);
         Ok(())
     } else {
@@ -491,19 +489,32 @@ async fn established(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
 
     let accepted = accept_data(skcb, &seg_hdr, seg_payload);
 
-    if matches!(accepted, AcceptResult::Fin) {
-        skcb.tcb.rcv_nxt = skcb.tcb.rcv_nxt.wrapping_add(1);
-
-        if skcb.snd_buf.is_empty() {
-            skcb.send_fin_ack().await?;
-            skcb.change_state(TCPState::LastAck);
+    match accepted {
+        AcceptResult::NotExpected | AcceptResult::Data => {
+            if skcb.snd_buf.is_empty() && skcb.tcb.shutdown_init {
+                skcb.send_fin_ack().await?;
+                skcb.change_state(TCPState::FinWait1);
+                return Ok(());
+            }
+            skcb.send_ack().await?
+        }
+        AcceptResult::PureAck => {
+            // we only send out data if we got something to send
+            trace!("got pure ack, trying to send data...");
+            skcb.try_send_data().await?;
             return Ok(());
-        } else {
-            skcb.change_state(TCPState::CloseWait);
+        }
+        AcceptResult::Fin => {
+            if skcb.snd_buf.is_empty() {
+                skcb.send_fin_ack().await?;
+                skcb.change_state(TCPState::LastAck);
+                return Ok(());
+            } else {
+                skcb.send_ack().await?;
+                skcb.change_state(TCPState::CloseWait);
+            }
         }
     }
-
-    skcb.send_ack().await?;
     Ok(())
 }
 
@@ -518,6 +529,7 @@ async fn check_ack(skcb: &mut SKCB) -> Result<bool> {
     let mut ackd = false;
 
     // does the segment ACK in flight data (snd_una)?
+    // SND_UNA < SEG_ACK <= SND_NXT
     if seq_gt(seg_ack, snd_una) {
         if seq_gt(seg_ack, snd_nxt) {
             // the ack lies beyond what we sent
@@ -530,7 +542,7 @@ async fn check_ack(skcb: &mut SKCB) -> Result<bool> {
         let mut acked = seg_ack.wrapping_sub(snd_una) as usize;
 
         // we have to handle the case where a FIN takes up a sequence number but doesnt mess
-        // with our buffer
+        // with our send buffer
         if matches!(skcb.status, TCPState::FinWait1 | TCPState::LastAck) {
             acked -= 1;
         }
@@ -582,15 +594,23 @@ async fn check_ack(skcb: &mut SKCB) -> Result<bool> {
 }
 
 enum AcceptResult {
-    Not,
+    // segment seq is not rcv_next
+    NotExpected,
+
+    // segment is acceptable ack with no data
+    PureAck,
+
+    // segment is acceptable ack with data
     Data,
+
+    // segment is acceptable ack with fin and possibly data
     Fin,
 }
 
 /// helper functon for handling receiving data, returns true if the data was accepted
 fn accept_data(skcb: &mut SKCB, seg_hdr: &TCPHdr, seg_payload: Option<TCPPayload>) -> AcceptResult {
     if skcb.tcb.seg_seq != skcb.tcb.rcv_nxt {
-        return AcceptResult::Not;
+        return AcceptResult::NotExpected;
     } else {
         // TODO:
         // If this check returns false, then the received segment is
@@ -601,18 +621,21 @@ fn accept_data(skcb: &mut SKCB, seg_hdr: &TCPHdr, seg_payload: Option<TCPPayload
     // since this routine runs after check_seg() the only possible case left is seg_seq == rcv_next
 
     // segment is next expected data so we move the window
-    if let Some(seg_data) = seg_payload {
+    if let Some(ref seg_data) = seg_payload {
         let rcv_nxt = skcb.tcb.rcv_nxt;
 
         skcb.rcv_buf.insert(seg_data.as_bytes(), rcv_nxt);
         skcb.tcb.rcv_nxt = rcv_nxt.wrapping_add(skcb.tcb.seg_len);
         skcb.tcb.rcv_wnd = skcb.rcv_buf.available_cap();
 
-        skcb.try_empty_rcv_buffer();
+        skcb.service_rcv_request();
     };
 
     if seg_hdr.is_fin() {
+        skcb.tcb.rcv_nxt = skcb.tcb.rcv_nxt.wrapping_add(1);
         AcceptResult::Fin
+    } else if seg_payload.is_none() {
+        AcceptResult::PureAck
     } else {
         AcceptResult::Data
     }

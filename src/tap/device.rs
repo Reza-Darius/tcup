@@ -442,8 +442,6 @@ pub enum TapError {
 
 #[cfg(test)]
 mod test {
-    use std::net::Ipv4Addr;
-
     use futures::StreamExt;
     use rtnetlink::packet_route::{address::AddressAttribute, link::LinkAttribute};
 

@@ -14,6 +14,7 @@ use crate::eth::{ETH_HDR_SIZE, ETH_PAY_MIN_SIZE};
 const ARP_PACKET_SIZE: usize = std::mem::size_of::<ArpMsg>();
 
 /// enum to track ARP changes in case we need to deal with waiting IP packets
+#[derive(Debug)]
 pub enum ARPServiceResult {
     Reply(Packet<ETH>),
     Updated(Ipv4Addr),
@@ -161,7 +162,7 @@ impl Packet<ARP> {
     }
 }
 
-#[derive(Default, Clone, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[derive(Default, Debug, Clone, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
 #[repr(C, packed)]
 pub struct ArpMsg {
     // Header

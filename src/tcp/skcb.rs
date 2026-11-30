@@ -1,7 +1,9 @@
+use std::debug_assert_matches;
 use std::net::SocketAddrV4;
 use std::ops::{Deref, DerefMut};
 use std::time::Instant;
 
+use anyhow::anyhow;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::oneshot;
 use tracing::{debug, error, instrument, trace, warn};
@@ -91,7 +93,7 @@ pub enum Open {
 }
 
 /// transmission control block
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TCB {
     /// unacknowledged data in flight
     pub snd_una: u32,
@@ -132,7 +134,6 @@ pub struct TCB {
     /// advertised window of the current segment
     pub seg_wnd: u16,
 
-    pub snd_opts: TCPOpts,
     pub rcv_opts: TCPOpts,
 
     /// remembers the last segment to take measurements against
@@ -148,13 +149,49 @@ pub struct TCB {
     pub shutdown_init: bool,
 }
 
+impl Default for TCB {
+    fn default() -> Self {
+        Self {
+            snd_una: Default::default(),
+            snd_nxt: Default::default(),
+            snd_wnd: Default::default(),
+            snd_wl1: Default::default(),
+            snd_wl2: Default::default(),
+            snd_mss: DEFAULT_MSS,
+            cwnd: Default::default(),
+            ssthresh: u16::MAX as u32,
+            last_rt_seq: Default::default(),
+            rcv_nxt: Default::default(),
+            rcv_wnd: SND_RCV_BUF_SIZE,
+            iss: Default::default(),
+            irs: Default::default(),
+            seg_seq: Default::default(),
+            seg_ack: Default::default(),
+            seg_len: Default::default(),
+            seg_wnd: Default::default(),
+            rcv_opts: Default::default(),
+            rtt_probe: Default::default(),
+            rto: Default::default(),
+            rto_set: Default::default(),
+            syn_retries: Default::default(),
+            last_received_ack: Default::default(),
+            shutdown_init: Default::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SentSegment {
     pub seq_start: u32,
-    pub seq_end: u32,
     pub sent: Instant,
     pub retransmission: bool,
 }
+
+// #[derive(Debug, Clone, Copy)]
+// pub enum SentSegment {
+//     Segment { seq_start: u32, sent: Instant },
+//     Retransmission,
+// }
 
 // https://datatracker.ietf.org/doc/html/rfc9293#name-state-machine-overview
 #[derive(Debug, Clone, Copy, Default)]
@@ -181,7 +218,7 @@ impl SKCB {
         local_addr: SocketAddrV4,
         timer_tx: TCPTimerCBHandle,
     ) -> Self {
-        let mut skcb = SKCB {
+        SKCB {
             inner: Box::new(SKCBInner {
                 tcb: TCB::default(),
                 open: Open::Passive,
@@ -200,12 +237,7 @@ impl SKCB {
                 pending_connect: None,
                 timer_chan: timer_tx,
             }),
-        };
-
-        skcb.tcb.ssthresh = u16::MAX as u32; // setting this to an arbitrary high value
-        skcb.tcb.rcv_wnd = SND_RCV_BUF_SIZE;
-        skcb.tcb.snd_mss = DEFAULT_MSS;
-        skcb
+        }
     }
 
     /// event loop listening for user calls, data segments and timers
@@ -240,7 +272,8 @@ impl SKCB {
             }
         }
 
-        self.try_empty_rcv_buffer();
+        self.service_rcv_request();
+        self.timer_chan.remove_socket().await;
         debug!("closing socket");
         Ok(())
     }
@@ -266,6 +299,9 @@ impl SKCB {
                     self.change_state(TCPState::Closed);
                     return Ok(());
                 }
+
+                // TODO: make sure this works with pipelining:
+                // we have to remember the first seq of a series of retransmissted packets
 
                 // adjust congestion window
                 // if we retransmit as segment for the first time we update ssthresh
@@ -308,6 +344,12 @@ impl SKCB {
                 seg_handler(self, packet).await?;
             }
             SKCBMessage::Receive { resp } => {
+                if self.tcb.shutdown_init {
+                    resp.send(Err(TCPError::SocketError("connection closing".to_string())))
+                        .map_err(|_| ChannelError)?;
+                    return Ok(());
+                };
+
                 if !self.is_synchronized() {
                     self.pending_rcv = Some(resp);
                     return Ok(());
@@ -322,6 +364,12 @@ impl SKCB {
                 }
             }
             SKCBMessage::Send { data, resp } => {
+                if self.tcb.shutdown_init {
+                    resp.send(Err(TCPError::SocketError("connection closing".to_string())))
+                        .map_err(|_| ChannelError)?;
+                    return Ok(());
+                };
+
                 if data.is_empty() {
                     resp.send(Err(TCPError::SocketError(
                         "send call error: empty data buffer".to_string(),
@@ -339,19 +387,10 @@ impl SKCB {
 
                     // send some data if we can
                     TCPState::Established | TCPState::CloseWait => {
-                        match self.snd_buf.insert(data) {
-                            Err(e) => Err(e),
-                            Ok(_) => {
-                                let window = self.usable_window();
-                                if window > 0 {
-                                    trace!("window permits sending data immediately");
-                                    self.send_ack().await?;
-                                } else {
-                                    trace!(window, "cant send data right now: window is closed")
-                                }
-                                Ok(())
-                            }
-                        }
+                        self.snd_buf.insert(data)?;
+                        self.try_send_data()
+                            .await
+                            .map(|_| {})
                     }
 
                     _ => Err(TCPError::SocketError(
@@ -362,7 +401,7 @@ impl SKCB {
                 resp.send(result).map_err(|_| ChannelError)?;
             }
             SKCBMessage::Status(sender) => {
-                sender.send(self.status);
+                sender.send(self.status).map_err(|_| ChannelError)?;
             }
         };
 
@@ -407,7 +446,7 @@ impl SKCB {
         }
     }
 
-    /// gets the amount of bytes that can be sent
+    /// gets the amount of new bytes that can be sent
     pub(super) fn usable_window(&self) -> u32 {
         // send window: SND_UNA + SND_WND - SND_NXT
         let snd_wnd = self
@@ -456,9 +495,6 @@ impl SKCB {
 
         let mut v = vec![0; offset]; // get a vec with room for incoming header
         v.extend_from_slice(data); // write payload
-
-        // advance window
-        self.tcb.snd_nxt = self.tcb.snd_nxt.wrapping_add(data_len);
 
         Some(TCPPayload::from_vec(v, offset))
     }
@@ -521,26 +557,43 @@ impl SKCB {
     pub(super) async fn retransmit(&mut self) -> Result<()> {
         let con = self.con();
         let mut hdr = self.hdr_template();
-        hdr.seq = self.tcb.snd_una.into();
 
         // get a payload
-        let mut seg_len = self.tcb.snd_nxt.wrapping_sub(self.tcb.snd_una);
+        let seg_len = self
+            .tcb
+            .snd_nxt
+            .wrapping_sub(self.tcb.snd_una)
+            .min(self.tcb.snd_mss as u32);
+
+        let offset = TCP_HDR_OFFSET + TCP_HDR_MINSIZE;
+        let Some(payload) = self
+            .snd_buf
+            .get_una_seg(seg_len)
+            .map(|data| TCPPayload::from_payload(data, offset))
+        else {
+            return Err(TCPError::SocketError(
+                "retransmit called with empty send buffer".to_string(),
+            ));
+        };
+
+        let seq_start = self.tcb.snd_una;
+        let mut seq_end = seq_start + seg_len;
 
         match self.status {
             TCPState::SynSent => {
                 hdr.set_syn();
                 self.tcb.syn_retries += 1;
-                seg_len -= 1;
+                seq_end += 1;
             }
             TCPState::SynReceived => {
                 hdr.set_syn();
                 hdr.set_ack();
-                seg_len -= 1;
+                seq_end += 1;
             }
             TCPState::FinWait1 | Closing | LastAck => {
                 hdr.set_fin();
                 hdr.set_ack();
-                seg_len -= 1;
+                seq_end += 1;
             }
             TCPState::Listen | TCPState::Closed => {
                 return Err(SKCBError("retransmit called in LISTEN state".into()));
@@ -548,23 +601,10 @@ impl SKCB {
             _ => {}
         }
 
-        let offset = TCP_HDR_OFFSET + TCP_HDR_MINSIZE;
-        let payload = self
-            .snd_buf
-            .get_una_seg(seg_len)
-            .map(|bytes| TCPPayload::from_vec(bytes.into(), offset));
-
-        // bookkeeping for RTO
-        let seq_start = hdr.seq.get();
-        let seq_end = seq_start.wrapping_add(
-            payload.as_ref().map(|payload| payload.len()).unwrap_or(0) as u32
-                + u32::from(hdr.is_syn())
-                + u32::from(hdr.is_fin()),
-        );
+        hdr.seq = seq_start.into();
 
         self.inner.tcb.rtt_probe = Some(SentSegment {
             seq_start,
-            seq_end,
             sent: Instant::now(),
             retransmission: true,
         });
@@ -574,7 +614,7 @@ impl SKCB {
             con.remote_ip,
             hdr,
             TCPOpts::default(),
-            payload,
+            Some(payload),
         );
 
         debug!(%hdr, "retransmitting packet"); // this prints incomplete information about the header but thats fine
@@ -585,52 +625,38 @@ impl SKCB {
     /// sends new data out to the connection
     pub(super) async fn output(
         &mut self,
-        mut hdr: TCPHdr,
+        hdr: TCPHdr,
         opts: TCPOpts,
         payload: Option<TCPPayload>,
     ) -> Result<()> {
         let con = self.con();
 
-        if matches!(self.status, TCPState::Established | TCPState::CloseWait)
-            && self.tcb.shutdown_init
-            && self.snd_buf.is_empty()
-        {
-            if matches!(self.status, TCPState::Established) {
-                self.change_state(TCPState::FinWait1);
-            }
-            if matches!(self.status, TCPState::CloseWait) {
-                self.change_state(TCPState::LastAck);
-            }
-
-            hdr.set_fin();
-            self.tcb.snd_nxt = self.tcb.snd_nxt.wrapping_add(1);
-            self.tcb.shutdown_init = false;
-        }
-
         // prepare a new RTT probe for RTO
         let seq_start = hdr.seq.get();
         let seg_len = payload.as_ref().map(|payload| payload.len()).unwrap_or(0) as u32;
-        let seq_end =
-            seq_start.wrapping_add(seg_len + u32::from(hdr.is_syn()) + u32::from(hdr.is_fin()));
+        let seq_end = seq_start.wrapping_add(seg_len + hdr.is_syn() as u32 + hdr.is_fin() as u32);
 
+        // we only probe when we advance the sequence number
         if seq_end > seq_start && self.inner.tcb.rtt_probe.is_none() {
             trace!("new RTT probe");
             self.inner.tcb.rtt_probe = Some(SentSegment {
                 seq_start,
-                seq_end,
                 sent: Instant::now(),
                 retransmission: false,
             });
-        }
 
-        // make sure we dont overrwite an running rto
-        if !self.tcb.rto_set && (payload.is_some() || hdr.is_fin() || hdr.is_syn()) {
-            self.start_rto().await;
+            // make sure we dont overrwite an running rto
+            if !self.tcb.rto_set {
+                self.start_rto().await;
+            }
         }
 
         if hdr.is_syn() {
             self.tcb.syn_retries += 1;
         }
+
+        // advance window
+        self.tcb.snd_nxt = seq_end;
 
         let packet = Packet::<TCP>::new(con.local_ip, con.remote_ip, hdr, opts, payload);
 
@@ -639,7 +665,7 @@ impl SKCB {
         Ok(())
     }
 
-    /// sends an ack based on current control block values
+    /// sends an ack based on current control block values, possibly with data from the send buffer
     ///
     /// can also serve as challenge ack
     pub(super) async fn send_ack(&mut self) -> Result<()> {
@@ -648,6 +674,33 @@ impl SKCB {
 
         tcp_hdr.set_ack();
         self.output(tcp_hdr, TCPOpts::default(), payload).await
+    }
+
+    /// sends an ACK without any data from the send buffer
+    pub(super) async fn send_pure_ack(&mut self) -> Result<()> {
+        let mut tcp_hdr = self.hdr_template();
+
+        tcp_hdr.set_ack();
+        self.output(tcp_hdr, TCPOpts::default(), None).await
+    }
+
+    /// tries to send an ACK with data from the send buffer, if no data can be send, nothing goes out
+    ///
+    /// returns 0 if no packet was sent, otherwise the amount of bytes in the payload
+    pub(super) async fn try_send_data(&mut self) -> Result<usize> {
+        debug_assert_matches!(self.status, TCPState::Established | TCPState::CloseWait);
+
+        let Some(payload) = self.check_snd_data(0) else {
+            return Ok(0);
+        };
+
+        let mut tcp_hdr = self.hdr_template();
+        tcp_hdr.set_ack();
+        let payload_len = payload.len();
+
+        self.output(tcp_hdr, TCPOpts::default(), Some(payload))
+            .await?;
+        Ok(payload_len)
     }
 
     pub(super) async fn send_fin(&mut self) -> Result<()> {
@@ -685,7 +738,7 @@ impl SKCB {
                 tcp_hdr.seq = self.tcb.seg_ack.into();
             }
             _ => {
-                if self.check_ack() {
+                if self.check_acceptable_ack() {
                     tcp_hdr.seq = tcp_hdr.ack;
                 } else {
                     tcp_hdr.seq = 0.into();
@@ -699,19 +752,17 @@ impl SKCB {
     }
 
     /// checks for acceptable ACK
-    pub(super) fn check_ack(&self) -> bool {
+    ///
+    /// SND_UNA < SEG_ACK <= SND_NXT
+    pub(super) fn check_acceptable_ack(&self) -> bool {
         let inner = &self.inner;
 
-        let snd_una = inner.tcb.snd_una;
-        let seg_ack = inner.tcb.seg_ack;
-        let snd_nxt = inner.tcb.snd_nxt;
-
-        // SND_UNA < SEG_ACK <= SND_NXT
-        seq_lt(snd_una, seg_ack) && seq_lte(seg_ack, snd_nxt)
+        seq_lt(inner.tcb.snd_una, inner.tcb.seg_ack)
+            && seq_lte(inner.tcb.seg_ack, inner.tcb.snd_nxt)
     }
 
     /// checks for acceptable segment, i.e a segment that respects our receive window
-    pub(super) fn check_seq(&self) -> bool {
+    pub(super) fn check_acceptable_seq(&self) -> bool {
         match self.status {
             TCPState::Listen | TCPState::SynSent => {
                 panic!("seg check triggered in unacceptable state")
@@ -765,7 +816,7 @@ impl SKCB {
     }
 
     /// tries to pull bytes out of the rcv buffer if we have a pending request
-    pub(super) fn try_empty_rcv_buffer(&mut self) {
+    pub(super) fn service_rcv_request(&mut self) {
         if self.pending_rcv.is_some() // we dont pop front to not lose the sender
             && let Some(data) = self.rcv_buf.pop_first()
         {
@@ -782,7 +833,10 @@ impl SKCB {
 
     /// initiates the closing routine
     pub(super) async fn init_close(&mut self) -> Result<()> {
-        debug_assert!(!self.tcb.shutdown_init);
+        if self.tcb.shutdown_init {
+            return Ok(());
+        }
+
         trace!("closing initiated");
         match self.status {
             TCPState::Established => {

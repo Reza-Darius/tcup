@@ -12,10 +12,8 @@ const OPT_WSCL: u8 = 3;
 const OPT_WSCL_LEN: usize = 3;
 const OPT_SACK_PERM: u8 = 4;
 const OPT_SACK_PERM_LEN: usize = 2;
-const OPT_SACK: u8 = 5; // n size
 const OPT_TIME_STMP: u8 = 8;
 const OPT_TIME_STMP_LEN: usize = 10;
-const OPT_FAST_OPEN: u8 = 34; // n size
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TCPOpts {
@@ -150,6 +148,7 @@ impl TCPOpts {
 }
 
 /// wrapper for a byte array
+#[derive(Debug)]
 pub struct TCPOptsBytes {
     data: [u8; TCP_OPT_MAX_SIZE],
     len: usize,

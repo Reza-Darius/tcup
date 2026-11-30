@@ -8,11 +8,7 @@ use zerocopy::{BE, FromBytes, Immutable, IntoBytes, KnownLayout, U16};
 use crate::eth::Mac;
 use crate::ip::IpErr::{BuildError, ParseError, UnsupportedProtocol};
 use crate::utils::packet::*;
-use crate::{
-    eth::ETH_HDR_SIZE,
-    ip::error::IpErr,
-    utils::{calc_checksum_be, packet::Packet},
-};
+use crate::{eth::ETH_HDR_SIZE, ip::error::IpErr, utils::calc_checksum_be};
 
 pub const IP_HDR_MINSIZE: u8 = 20;
 pub const IP_HDR_MAXSIZE: u8 = 60;

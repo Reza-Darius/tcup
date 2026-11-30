@@ -114,23 +114,6 @@ fn right(idx: usize) -> usize {
     (idx * 2) + 2
 }
 
-#[derive(Debug)]
-pub struct MinHeapIter<T> {
-    cound: usize,
-    heap: MinHeap<T>,
-}
-
-impl<T> Iterator for MinHeapIter<T>
-where
-    T: Ord,
-{
-    type Item = T;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        todo!()
-    }
-}
-
 #[cfg(test)]
 mod heap_test {
     use super::*;

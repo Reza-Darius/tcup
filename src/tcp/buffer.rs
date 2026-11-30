@@ -47,7 +47,11 @@ impl SendBuf {
 
         let out_slice = &self.data[lo..hi];
 
-        trace!("got {} bytes from send buffer", out_slice.len());
+        trace!(
+            snd_buf_len = self.data.len(),
+            "got {} bytes from send buffer",
+            out_slice.len()
+        );
         Some(out_slice)
     }
 

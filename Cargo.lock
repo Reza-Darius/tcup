@@ -723,7 +723,6 @@ dependencies = [
  "futures",
  "libc",
  "num_enum",
- "parking_lot",
  "pin-project-lite",
  "rtnetlink",
  "rustix",

@@ -17,7 +17,7 @@ Tcup is an asynchronous virtual networking interface capable of handling TCP/IP 
 
 ## Current WIP
 
-- Congestion window and pipelining
+- Pipelining
 
 ## Quick demo
 
