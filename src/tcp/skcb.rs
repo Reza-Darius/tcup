@@ -3,7 +3,6 @@ use std::net::SocketAddrV4;
 use std::ops::{Deref, DerefMut};
 use std::time::Instant;
 
-use anyhow::anyhow;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::oneshot;
 use tracing::{debug, error, instrument, trace, warn};
@@ -27,7 +26,6 @@ use crate::tcp::{
 use crate::utils::packet::{Packet, TCP};
 
 pub const WRD_SIZE: usize = 4;
-
 pub const CHAN_BUF_SIZE: usize = ETH_FRAME_MAX_SIZE * 100;
 
 pub const SND_RCV_BUF_SIZE: u16 = 10000;
@@ -137,7 +135,7 @@ pub struct TCB {
     pub rcv_opts: TCPOpts,
 
     /// remembers the last segment to take measurements against
-    pub rtt_probe: Option<SentSegment>,
+    pub rtt_probe: Option<LastSentSegment>,
     pub rto: RTO,
     pub rto_set: bool,
 
@@ -181,17 +179,10 @@ impl Default for TCB {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct SentSegment {
-    pub seq_start: u32,
-    pub sent: Instant,
-    pub retransmission: bool,
+pub enum LastSentSegment {
+    Segment { seq_start: u32, sent: Instant },
+    Retransmission,
 }
-
-// #[derive(Debug, Clone, Copy)]
-// pub enum SentSegment {
-//     Segment { seq_start: u32, sent: Instant },
-//     Retransmission,
-// }
 
 // https://datatracker.ietf.org/doc/html/rfc9293#name-state-machine-overview
 #[derive(Debug, Clone, Copy, Default)]
@@ -388,9 +379,7 @@ impl SKCB {
                     // send some data if we can
                     TCPState::Established | TCPState::CloseWait => {
                         self.snd_buf.insert(data)?;
-                        self.try_send_data()
-                            .await
-                            .map(|_| {})
+                        self.try_send_data().await.map(|_| {})
                     }
 
                     _ => Err(TCPError::SocketError(
@@ -491,12 +480,8 @@ impl SKCB {
 
         let data = self.snd_buf.get_una_seg(n_send_bytes)?;
         let offset = TCP_HDR_OFFSET + TCP_HDR_MINSIZE + opt_len;
-        let data_len = data.len() as u32;
 
-        let mut v = vec![0; offset]; // get a vec with room for incoming header
-        v.extend_from_slice(data); // write payload
-
-        Some(TCPPayload::from_vec(v, offset))
+        Some(TCPPayload::from_slice(data, offset))
     }
 
     /// updates the control block with a new segment
@@ -543,11 +528,10 @@ impl SKCB {
     pub(super) fn try_take_rtt_sample(&mut self) {
         // if we got an ack for outgoing data that wasnt a retransmission we can take a RTT
         // measurment
-        if let Some(seg) = self.tcb.rtt_probe
-            && !seg.retransmission
-            && seq_gt(self.tcb.seg_ack, seg.seq_start)
+        if let Some(LastSentSegment::Segment { seq_start, sent }) = self.tcb.rtt_probe
+            && seq_gt(self.tcb.seg_ack, seq_start)
         {
-            self.update_rto(seg.sent);
+            self.update_rto(sent);
 
             // don't sample this transmission again.
             self.tcb.rtt_probe = None;
@@ -569,7 +553,7 @@ impl SKCB {
         let Some(payload) = self
             .snd_buf
             .get_una_seg(seg_len)
-            .map(|data| TCPPayload::from_payload(data, offset))
+            .map(|data| TCPPayload::from_slice(data, offset))
         else {
             return Err(TCPError::SocketError(
                 "retransmit called with empty send buffer".to_string(),
@@ -603,11 +587,7 @@ impl SKCB {
 
         hdr.seq = seq_start.into();
 
-        self.inner.tcb.rtt_probe = Some(SentSegment {
-            seq_start,
-            sent: Instant::now(),
-            retransmission: true,
-        });
+        self.inner.tcb.rtt_probe = Some(LastSentSegment::Retransmission);
 
         let packet = Packet::<TCP>::new(
             con.local_ip,
@@ -639,10 +619,9 @@ impl SKCB {
         // we only probe when we advance the sequence number
         if seq_end > seq_start && self.inner.tcb.rtt_probe.is_none() {
             trace!("new RTT probe");
-            self.inner.tcb.rtt_probe = Some(SentSegment {
+            self.inner.tcb.rtt_probe = Some(LastSentSegment::Segment {
                 seq_start,
                 sent: Instant::now(),
-                retransmission: false,
             });
 
             // make sure we dont overrwite an running rto

@@ -177,14 +177,8 @@ pub struct TCPPayload {
 }
 
 impl TCPPayload {
-    /// the caller is responsible for placing the payload at the correct offset
-    ///
-    /// offset should be ETH_HDR_SIZE + IP_HDR_MINSIZE + tcp header size
-    pub fn from_vec(data: Vec<u8>, offset: usize) -> Self {
-        TCPPayload { data, offset }
-    }
-
-    pub fn from_payload(data: &[u8], offset: usize) -> Self {
+    /// construct a TCP payload from a slice that represents the payload at offset in the packet
+    pub fn from_slice(data: &[u8], offset: usize) -> Self {
         let mut buf = Vec::with_capacity(offset + data.len());
         buf.resize(offset, 0);
         buf.extend_from_slice(data);
@@ -573,9 +567,7 @@ mod tests {
             None
         } else {
             let offset = ETH_HDR_SIZE + IP_HDR_MINSIZE as usize + h.len();
-            let mut v = vec![0; offset];
-            v.extend_from_slice(payload);
-            Some(TCPPayload::from_vec(v, offset))
+            Some(TCPPayload::from_slice(payload, offset))
         };
 
         Packet::<TCP>::new(

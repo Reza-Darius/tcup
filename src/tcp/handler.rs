@@ -291,14 +291,19 @@ async fn syn_sent(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
     let seg_hdr = seg.hdr();
     let mut ack_ok = false;
 
-    if seg_hdr.is_ack() || skcb.check_acceptable_ack() {
+    if seg_hdr.is_ack() {
         if seq_lte(skcb.tcb.seg_ack, skcb.tcb.iss) || seq_gt(skcb.tcb.seg_ack, skcb.tcb.snd_nxt) {
             if !seg_hdr.is_rst() {
                 skcb.send_rst().await?;
             }
             return Ok(());
         }
-        ack_ok = true
+
+        if seq_lte(skcb.tcb.snd_una, skcb.tcb.seg_ack)
+            && seq_lte(skcb.tcb.seg_ack, skcb.tcb.snd_nxt)
+        {
+            ack_ok = true
+        }
     }
 
     if seg_hdr.is_rst() {
@@ -312,56 +317,59 @@ async fn syn_sent(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
         return Err(HandlerError("cant process fin segment".to_string()));
     }
 
-    if seg_hdr.is_syn() {
-        skcb.tcb.rcv_nxt = skcb.tcb.seg_seq.wrapping_add(1);
-        skcb.tcb.irs = skcb.tcb.seg_seq;
-        // If an MSS Option is not received at connection setup, TCP implementations MUST assume a default send MSS of 536 (576 - 40) for IPv4 or 1220 (1280 - 60) for IPv6 (MUST-15).
-        if let Some(mss) = seg.options().and_then(|opts| opts.mss) {
-            skcb.tcb.snd_mss = mss;
-        }
-        skcb.tcb.cwnd = (INITIAL_CWND_FACTOR as u16 * skcb.tcb.snd_mss) as u32;
+    if !seg_hdr.is_syn() {
+        return Ok(());
+    }
 
-        if ack_ok {
-            skcb.tcb.snd_una = skcb.tcb.seg_ack;
-            skcb.tcb.last_received_ack = Some(Instant::now());
-            skcb.stop_rto().await;
-            debug_assert_eq!(skcb.tcb.snd_una, skcb.tcb.snd_nxt);
-        }
+    skcb.tcb.rcv_nxt = skcb.tcb.seg_seq.wrapping_add(1);
+    skcb.tcb.irs = skcb.tcb.seg_seq;
 
-        skcb.tcb.snd_wnd = skcb.tcb.seg_wnd;
-        skcb.tcb.snd_wl1 = skcb.tcb.seg_seq;
-        skcb.tcb.snd_wl2 = skcb.tcb.seg_ack;
+    // If an MSS Option is not received at connection setup, TCP implementations MUST assume a default send MSS of 536 (576 - 40) for IPv4 or 1220 (1280 - 60) for IPv6 (MUST-15).
+    if let Some(mss) = seg.options().and_then(|opts| opts.mss) {
+        skcb.tcb.snd_mss = mss;
+    }
+    skcb.tcb.cwnd = (INITIAL_CWND_FACTOR as u16 * skcb.tcb.snd_mss) as u32;
 
-        if seq_gt(skcb.tcb.snd_una, skcb.tcb.iss) {
-            skcb.change_state(TCPState::Established);
-            skcb.try_take_rtt_sample();
-            skcb.send_ack().await?;
-        } else {
-            // simultaneous open path: we got a syn but not ack in response to our syn
-            let mut tcp_hdr = TCPHdr {
-                sport: skcb.l_addr.port().into(),
-                dport: skcb.r_addr.unwrap().port().into(),
-                seq: skcb.tcb.iss.into(),
-                ack: skcb.tcb.rcv_nxt.into(), // ACKing the irs
-                flags: TCPFlags::default(),
-                win_size: WND_SIZE.into(),
-                ..Default::default()
-            };
-            let opts = TCPOpts {
-                mss: Some(TCP_SEG_MAX_SIZE as u16),
-                ..Default::default()
-            };
+    if ack_ok {
+        skcb.tcb.snd_una = skcb.tcb.seg_ack;
+        skcb.tcb.last_received_ack = Some(Instant::now());
+        skcb.stop_rto().await;
+        debug_assert_eq!(skcb.tcb.snd_una, skcb.tcb.snd_nxt);
+    }
 
-            tcp_hdr.set_syn();
-            tcp_hdr.set_ack();
-            skcb.tcb.syn_retries = 1;
+    skcb.tcb.snd_wnd = skcb.tcb.seg_wnd;
+    skcb.tcb.snd_wl1 = skcb.tcb.seg_seq;
+    skcb.tcb.snd_wl2 = skcb.tcb.seg_ack;
 
-            skcb.output(tcp_hdr, opts, None).await?;
-            skcb.change_state(TCPState::SynReceived);
+    if seq_gt(skcb.tcb.snd_una, skcb.tcb.iss) {
+        skcb.change_state(TCPState::Established);
+        skcb.try_take_rtt_sample();
+        skcb.send_ack().await?;
+    } else {
+        // simultaneous open path: we got a syn but no ack
+        let mut tcp_hdr = TCPHdr {
+            sport: skcb.l_addr.port().into(),
+            dport: skcb.r_addr.unwrap().port().into(),
+            seq: skcb.tcb.iss.into(),
+            ack: skcb.tcb.rcv_nxt.into(), // ACKing the irs
+            flags: TCPFlags::default(),
+            win_size: WND_SIZE.into(),
+            ..Default::default()
+        };
+        let opts = TCPOpts {
+            mss: Some(TCP_SEG_MAX_SIZE as u16),
+            ..Default::default()
+        };
 
-            // TODO:
-            // If there are other controls or text in the segment, queue them for processing after the ESTABLISHED state has been reached, return.
-        }
+        tcp_hdr.set_syn();
+        tcp_hdr.set_ack();
+        skcb.tcb.syn_retries = 1;
+
+        skcb.output(tcp_hdr, opts, None).await?;
+        skcb.change_state(TCPState::SynReceived);
+
+        // TODO:
+        // If there are other controls or text in the segment, queue them for processing after the ESTABLISHED state has been reached, return.
     }
 
     Ok(())
@@ -499,6 +507,11 @@ async fn established(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
             skcb.send_ack().await?
         }
         AcceptResult::PureAck => {
+            if skcb.snd_buf.is_empty() && skcb.tcb.shutdown_init {
+                skcb.send_fin_ack().await?;
+                skcb.change_state(TCPState::FinWait1);
+                return Ok(());
+            }
             // we only send out data if we got something to send
             trace!("got pure ack, trying to send data...");
             skcb.try_send_data().await?;
@@ -536,9 +549,8 @@ async fn check_ack(skcb: &mut SKCB) -> Result<bool> {
             skcb.send_ack().await?;
             return Err(HandlerError("ACK lies beyond snd next".into()));
         }
-        // we got an ACK within our send window, we can move it forward
 
-        // - pop data from sendbuffer/retransmission queue
+        // we got an ACK within our send window, we can move it forward
         let mut acked = seg_ack.wrapping_sub(snd_una) as usize;
 
         // we have to handle the case where a FIN takes up a sequence number but doesnt mess
@@ -547,6 +559,7 @@ async fn check_ack(skcb: &mut SKCB) -> Result<bool> {
             acked -= 1;
         }
 
+        // pop data from sendbuffer/retransmission queue
         skcb.snd_buf.free(acked);
         skcb.tcb.snd_una = seg_ack;
         skcb.tcb.last_received_ack = Some(Instant::now());
@@ -561,8 +574,8 @@ async fn check_ack(skcb: &mut SKCB) -> Result<bool> {
 
         skcb.try_take_rtt_sample();
 
-        // - If the received segment acknowledges all outstanding data (snd_una equals snd_max), the
-        //   retransmission timer is turned off. Otherwise, if the persist timer is off, the retransmit timer is restarted
+        // If the received segment acknowledges all outstanding data (snd_una equals snd_max), the
+        // retransmission timer is turned off. Otherwise, if the persist timer is off, the retransmit timer is restarted
         if skcb.tcb.snd_una == skcb.tcb.snd_nxt {
             trace!("all outstanding data ACKd, stopping RTO");
             skcb.stop_rto().await;
@@ -614,8 +627,8 @@ fn accept_data(skcb: &mut SKCB, seg_hdr: &TCPHdr, seg_payload: Option<TCPPayload
     } else {
         // TODO:
         // If this check returns false, then the received segment is
-        // either a retransmission or a segment beyond the one expected
-        // right now we just drop the packet
+        // either a retransmission (RCV_NXT > SEG_SEQ) or a segment beyond the one expected
+        // (RCV_NXT < SEG_SEQ), right now we just drop the packet
     }
 
     // since this routine runs after check_seg() the only possible case left is seg_seq == rcv_next
