@@ -5,10 +5,9 @@ use std::time::Instant;
 use tracing::trace;
 
 use super::error::TCPError;
-use crate::eth::ETH_FRAME_MAX_SIZE;
 use crate::tcp::error::TCPError::HandlerError;
 use crate::tcp::seq::*;
-use crate::tcp::skcb::INITIAL_CWND_FACTOR;
+use crate::tcp::skcb::{INITIAL_CWND_FACTOR, SND_RCV_BUF_SIZE};
 use crate::tcp::tcp_packet::{TCP_HDR_MINSIZE, TCP_SEG_MAX_SIZE, TCPPayload};
 use crate::tcp::timer::{FIN_TIMEOUT, TimerKind};
 use crate::tcp::{
@@ -18,10 +17,7 @@ use crate::tcp::{
 };
 use crate::utils::packet::{Packet, TCP};
 
-pub const WRD_SIZE: usize = 4;
-pub const WND_SIZE: u16 = 10000;
-
-pub const CHAN_BUF_SIZE: usize = ETH_FRAME_MAX_SIZE * 100;
+pub const WND_SIZE: u16 = SND_RCV_BUF_SIZE;
 
 type Result<T> = std::result::Result<T, TCPError>;
 
@@ -299,6 +295,7 @@ async fn syn_sent(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
             return Ok(());
         }
 
+        // SND_UNA =< SEG_ACK =< SND_NXT
         if seq_lte(skcb.tcb.snd_una, skcb.tcb.seg_ack)
             && seq_lte(skcb.tcb.seg_ack, skcb.tcb.snd_nxt)
         {
@@ -341,6 +338,7 @@ async fn syn_sent(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
     skcb.tcb.snd_wl1 = skcb.tcb.seg_seq;
     skcb.tcb.snd_wl2 = skcb.tcb.seg_ack;
 
+    // did your ISS get acked?
     if seq_gt(skcb.tcb.snd_una, skcb.tcb.iss) {
         skcb.change_state(TCPState::Established);
         skcb.try_take_rtt_sample();
@@ -541,15 +539,15 @@ async fn check_ack(skcb: &mut SKCB) -> Result<bool> {
 
     let mut ackd = false;
 
+    // the ack lies beyond what we sent
+    if seq_gt(seg_ack, snd_nxt) {
+        skcb.send_ack().await?;
+        return Err(HandlerError("ACK lies beyond snd next".into()));
+    }
+
     // does the segment ACK in flight data (snd_una)?
     // SND_UNA < SEG_ACK <= SND_NXT
     if seq_gt(seg_ack, snd_una) {
-        if seq_gt(seg_ack, snd_nxt) {
-            // the ack lies beyond what we sent
-            skcb.send_ack().await?;
-            return Err(HandlerError("ACK lies beyond snd next".into()));
-        }
-
         // we got an ACK within our send window, we can move it forward
         let mut acked = seg_ack.wrapping_sub(snd_una) as usize;
 
@@ -564,13 +562,7 @@ async fn check_ack(skcb: &mut SKCB) -> Result<bool> {
         skcb.tcb.snd_una = seg_ack;
         skcb.tcb.last_received_ack = Some(Instant::now());
 
-        // adjusting congestion window
-        if skcb.tcb.cwnd < skcb.tcb.ssthresh {
-            skcb.tcb.cwnd += u32::min(acked as u32, skcb.tcb.snd_mss as u32);
-        } else {
-            let mss = skcb.tcb.snd_mss as u32;
-            skcb.tcb.cwnd += (mss * mss) / skcb.tcb.cwnd;
-        }
+        skcb.adjust_cwnd(acked as u32);
 
         skcb.try_take_rtt_sample();
 
@@ -588,6 +580,11 @@ async fn check_ack(skcb: &mut SKCB) -> Result<bool> {
         // - if the buffer has been fully acknowledged, return OK response to user
         ackd = true;
     };
+
+    // if we dont ACK new data we have to deal with duplicate ACKs
+    if !ackd {
+        skcb.fast_recovery().await;
+    }
 
     // update send window
     if seq_lt(skcb.tcb.snd_wl1, seg_seq)

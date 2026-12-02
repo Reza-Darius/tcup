@@ -41,7 +41,7 @@ impl TCPOpts {
         len
     }
 
-    /// size on the wire, padded up to 32-bits
+    /// size on the wire
     pub fn len(&self) -> usize {
         (self.raw_len() + 3) & !3
     }

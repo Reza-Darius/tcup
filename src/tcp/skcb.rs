@@ -7,7 +7,6 @@ use tokio::sync::mpsc::Receiver;
 use tokio::sync::oneshot;
 use tracing::{debug, error, instrument, trace, warn};
 
-use crate::eth::ETH_FRAME_MAX_SIZE;
 use crate::server::services::arp_svc::ARPServiceHandle;
 use crate::tcp::TCPError::{ChannelError, SKCBError};
 use crate::tcp::TCPState::{Closing, LastAck};
@@ -24,9 +23,6 @@ use crate::tcp::{
     tcp_packet::{TCPFlags, TCPHdr},
 };
 use crate::utils::packet::{Packet, TCP};
-
-pub const WRD_SIZE: usize = 4;
-pub const CHAN_BUF_SIZE: usize = ETH_FRAME_MAX_SIZE * 100;
 
 pub const SND_RCV_BUF_SIZE: u16 = 10000;
 const DEFAULT_MSS: u16 = 536;
@@ -110,8 +106,11 @@ pub struct TCB {
     pub cwnd: u32,
     /// slow start threshhold
     pub ssthresh: u32,
-    /// the seq number of the last retransmission
+    /// the SEQ of the last retransmission
     pub last_rt_seq: u32,
+    /// the received ACK and the amount of times we've seen it
+    pub last_rcvd_ack: (u32, u8),
+    pub fast_recovery: bool,
 
     /// next byte to receive, incrementing this is equivalent to ACKing data in the response
     pub rcv_nxt: u32,
@@ -156,9 +155,11 @@ impl Default for TCB {
             snd_wl1: Default::default(),
             snd_wl2: Default::default(),
             snd_mss: DEFAULT_MSS,
-            cwnd: Default::default(),
+            cwnd: DEFAULT_MSS as u32 * INITIAL_CWND_FACTOR as u32,
             ssthresh: u16::MAX as u32,
             last_rt_seq: Default::default(),
+            last_rcvd_ack: Default::default(),
+            fast_recovery: false,
             rcv_nxt: Default::default(),
             rcv_wnd: SND_RCV_BUF_SIZE,
             iss: Default::default(),
@@ -295,7 +296,7 @@ impl SKCB {
                 // we have to remember the first seq of a series of retransmissted packets
 
                 // adjust congestion window
-                // if we retransmit as segment for the first time we update ssthresh
+                // if we retransmit a segment for the first time we update ssthresh
                 if self.tcb.last_rt_seq != self.tcb.snd_una {
                     let flight_size = self.tcb.snd_nxt.wrapping_sub(self.tcb.snd_una);
                     self.tcb.ssthresh = u32::max(flight_size / 2, self.tcb.snd_mss as u32 * 2);
@@ -494,6 +495,12 @@ impl SKCB {
         tcb.seg_ack = tcp_hdr.ack.get();
         tcb.seg_wnd = tcp_hdr.win_size.get();
         tcb.seg_len = ip_hdr.tot_len() as u32 - ip_hdr.len() as u32 - tcp_hdr.len() as u32;
+
+        if tcb.last_rcvd_ack.0 == tcb.seg_ack {
+            tcb.last_rcvd_ack.1 += 1;
+        } else {
+            tcb.last_rcvd_ack = (tcb.seg_ack, 0);
+        }
     }
 
     /// starts the RTO timer
@@ -538,6 +545,86 @@ impl SKCB {
         }
     }
 
+    /// checks to see if we need to do a fast retransmit, if so returns the amount of bytes sent
+    pub async fn fast_recovery(&mut self) -> Option<u32> {
+        if self.tcb.fast_recovery {
+            self.tcb.cwnd += self.tcb.snd_mss as u32;
+            return None;
+        }
+
+        if !(self.tcb.last_rcvd_ack.1 > 3 && self.outstanding_data()) {
+            return None;
+        }
+
+        // --- retransmit missing segment
+
+        let req_len = u32::min(
+            self.tcb.snd_mss as u32,
+            self.tcb.snd_nxt.wrapping_sub(self.tcb.snd_una),
+        );
+
+        let seq_offset = self.tcb.seg_ack.wrapping_sub(self.tcb.snd_una);
+        let pay = self
+            .snd_buf
+            .get_una_seg(req_len + seq_offset)
+            .map(|pay| &pay[seq_offset as usize..])
+            .expect("we have outstanding data so this cant be empty");
+        let pay_len = pay.len() as u32;
+
+        let offset = TCP_HDR_OFFSET + TCP_HDR_MINSIZE;
+        let payload = TCPPayload::from_slice(pay, offset);
+        let con = self.con();
+
+        let mut hdr = self.hdr_template();
+        hdr.seq = self.tcb.seg_ack.into();
+        hdr.set_ack();
+
+        let packet = Packet::<TCP>::new(
+            con.local_ip,
+            con.remote_ip,
+            hdr,
+            TCPOpts::default(),
+            Some(payload),
+        );
+        self.out_chan.send(packet.into()).await;
+
+        // --- adjust congestion paramter
+
+        // set sstresh = MIN(CWND / 2, MSS * 2)
+        let flight_size = self.tcb.snd_nxt.wrapping_sub(self.tcb.snd_una);
+        self.tcb.ssthresh = u32::max(flight_size / 2, self.tcb.snd_mss as u32 * 2);
+        // fast recovery: cwnd = ssthresh + MSS * 3
+        self.tcb.cwnd = self.tcb.ssthresh + self.tcb.snd_mss as u32 * 3;
+        self.tcb.fast_recovery = true;
+
+        Some(pay_len)
+    }
+
+    /// this routine should be called when an ACK acknowledges outstanding data
+    pub fn adjust_cwnd(&mut self, acked: u32) {
+        if self.tcb.fast_recovery {
+            debug_assert_eq!(
+                self.tcb.last_rcvd_ack.1, 0,
+                "we deflate when seeing a new ACK"
+            );
+
+            self.tcb.cwnd = self.tcb.ssthresh;
+            self.tcb.fast_recovery = false;
+            return;
+        }
+
+        if self.tcb.cwnd <= self.tcb.ssthresh {
+            self.tcb.cwnd += u32::min(acked, self.tcb.snd_mss as u32); // slow start
+        } else {
+            let mss = self.tcb.snd_mss as u32;
+            self.tcb.cwnd += (mss * mss) / self.tcb.cwnd; // congestion avoidance
+        }
+    }
+
+    pub fn outstanding_data(&self) -> bool {
+        seq_gt(self.tcb.snd_nxt, self.tcb.snd_una)
+    }
+
     pub(super) async fn retransmit(&mut self) -> Result<()> {
         let con = self.con();
         let mut hdr = self.hdr_template();
@@ -561,23 +648,19 @@ impl SKCB {
         };
 
         let seq_start = self.tcb.snd_una;
-        let mut seq_end = seq_start + seg_len;
 
         match self.status {
             TCPState::SynSent => {
                 hdr.set_syn();
                 self.tcb.syn_retries += 1;
-                seq_end += 1;
             }
             TCPState::SynReceived => {
                 hdr.set_syn();
                 hdr.set_ack();
-                seq_end += 1;
             }
             TCPState::FinWait1 | Closing | LastAck => {
                 hdr.set_fin();
                 hdr.set_ack();
-                seq_end += 1;
             }
             TCPState::Listen | TCPState::Closed => {
                 return Err(SKCBError("retransmit called in LISTEN state".into()));
@@ -653,14 +736,6 @@ impl SKCB {
 
         tcp_hdr.set_ack();
         self.output(tcp_hdr, TCPOpts::default(), payload).await
-    }
-
-    /// sends an ACK without any data from the send buffer
-    pub(super) async fn send_pure_ack(&mut self) -> Result<()> {
-        let mut tcp_hdr = self.hdr_template();
-
-        tcp_hdr.set_ack();
-        self.output(tcp_hdr, TCPOpts::default(), None).await
     }
 
     /// tries to send an ACK with data from the send buffer, if no data can be send, nothing goes out
