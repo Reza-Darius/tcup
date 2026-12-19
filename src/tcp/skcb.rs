@@ -506,6 +506,10 @@ impl SKCB {
         tcb.seg_wnd = tcp_hdr.win_size.get();
         tcb.seg_len = ip_hdr.tot_len() as u32 - ip_hdr.len() as u32 - tcp_hdr.len() as u32;
 
+        if tcp_hdr.is_syn() || tcp_hdr.is_fin() {
+            tcb.seg_len += 1;
+        }
+
         if tcb.last_rcvd_ack.0 == tcb.seg_ack {
             tcb.last_rcvd_ack.1 += 1;
         } else {
@@ -838,7 +842,11 @@ impl SKCB {
         //               or RCV.NXT =< SEG.SEQ+SEG.LEN-1 < RCV.NXT+RCV.WND
 
         if rcv_wnd == 0 {
-            seg_seq == rcv_nxt
+            if seg_len > 0 {
+                false
+            } else {
+                seg_seq == rcv_nxt
+            }
         } else if seg_len == 0 {
             seq_lte(rcv_nxt, seg_seq) && seq_lt(seg_seq, rcv_nxt + rcv_wnd)
         } else {

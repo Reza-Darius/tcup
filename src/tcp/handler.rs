@@ -631,23 +631,31 @@ fn accept_data(skcb: &mut SKCB, seg_hdr: &TCPHdr, seg_payload: Option<TCPPayload
 
     // since this routine runs after seq_acceptable() the only possible case left is seg_seq == rcv_next
 
-    // segment is next expected data so we can move the window
-    if let Some(ref seg_data) = seg_payload {
-        // the segment might carry data exceeding out window, in which case we trim it
-        // this also protects against a receive window of 0
-        let received_data = skcb.tcb.seg_len.min(skcb.tcb.rcv_wnd as u32);
-        let rcv_nxt = skcb.tcb.rcv_nxt;
+    let fin_ackd;
+    let rcv_nxt = skcb.tcb.rcv_nxt;
 
+    // the segment might carry data exceeding out window, in which case we trim it
+    let ackd_seq_len = skcb.tcb.seg_len.min(skcb.tcb.rcv_wnd as u32);
+
+    let received_data = if skcb.tcb.seg_len <= skcb.tcb.rcv_wnd as u32 && seg_hdr.is_fin() {
+        fin_ackd = true;
+        ackd_seq_len - 1
+    } else {
+        fin_ackd = false;
+        ackd_seq_len
+    };
+
+    skcb.tcb.rcv_nxt = rcv_nxt.wrapping_add(ackd_seq_len);
+
+    if let Some(ref seg_data) = seg_payload {
         skcb.rcv_buf
             .insert(&seg_data.as_bytes()[..received_data as usize], rcv_nxt);
-        skcb.tcb.rcv_nxt = rcv_nxt.wrapping_add(received_data);
         skcb.tcb.rcv_wnd = skcb.rcv_buf.available_cap();
 
         skcb.service_rcv_request();
     };
 
-    if seg_hdr.is_fin() {
-        skcb.tcb.rcv_nxt = skcb.tcb.rcv_nxt.wrapping_add(1);
+    if fin_ackd {
         AcceptResult::Fin
     } else if seg_payload.is_none() {
         AcceptResult::PureAck
