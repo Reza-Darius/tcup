@@ -18,7 +18,6 @@ use crate::tcp::{
 use crate::utils::packet::{Packet, TCP};
 
 pub const WND_SIZE: u16 = SND_RCV_BUF_SIZE;
-const MSS_SND_MIN: u16 = 48;
 
 type Result<T> = std::result::Result<T, TCPError>;
 
@@ -180,6 +179,8 @@ async fn listen(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
 
     // passive open:
 
+    skcb.set_mss(&seg);
+
     // configure initial sequence numbers
     skcb.tcb.iss = new_isn(&skcb.con());
     skcb.tcb.irs = skcb.tcb.seg_seq;
@@ -246,16 +247,11 @@ async fn syn_received(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
         skcb.tcb.snd_wl1 = skcb.tcb.seg_seq;
         skcb.tcb.snd_wl2 = skcb.tcb.seg_ack;
 
-        // If an MSS Option is not received at connection setup, TCP implementations MUST assume a default send MSS of 536 (576 - 40) for IPv4 or 1220 (1280 - 60) for IPv6 (MUST-15).
-        if let Some(mss) = seg.options().and_then(|opts| opts.mss) {
-            skcb.tcb.snd_mss = mss.max(MSS_SND_MIN);
-        }
-        skcb.tcb.cwnd = (INITIAL_CWND_FACTOR as u16 * skcb.tcb.snd_mss) as u32;
-
         skcb.change_state(TCPState::Established);
 
         // our syn got acked, we move the window
         skcb.try_take_rtt_sample();
+        skcb.stop_rto().await;
         skcb.tcb.snd_una = skcb.tcb.seg_ack;
         skcb.tcb.last_received_ack = Some(Instant::now());
         return established(skcb, seg).await;
@@ -322,16 +318,11 @@ async fn syn_sent(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
     skcb.tcb.rcv_nxt = skcb.tcb.seg_seq.wrapping_add(1);
     skcb.tcb.irs = skcb.tcb.seg_seq;
 
-    // If an MSS Option is not received at connection setup, TCP implementations MUST assume a default send MSS of 536 (576 - 40) for IPv4 or 1220 (1280 - 60) for IPv6 (MUST-15).
-    if let Some(mss) = seg.options().and_then(|opts| opts.mss) {
-        skcb.tcb.snd_mss = mss.max(MSS_SND_MIN);
-    }
-    skcb.tcb.cwnd = (INITIAL_CWND_FACTOR as u16 * skcb.tcb.snd_mss) as u32;
+    skcb.set_mss(&seg);
 
     if ack_ok {
         skcb.tcb.snd_una = skcb.tcb.seg_ack;
         skcb.tcb.last_received_ack = Some(Instant::now());
-        skcb.stop_rto().await;
         debug_assert_eq!(skcb.tcb.snd_una, skcb.tcb.snd_nxt);
     }
 
@@ -341,6 +332,7 @@ async fn syn_sent(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
 
     // did your ISS get acked?
     if seq_gt(skcb.tcb.snd_una, skcb.tcb.iss) {
+        skcb.stop_rto().await;
         skcb.change_state(TCPState::Established);
         skcb.try_take_rtt_sample();
         skcb.send_ack().await?;

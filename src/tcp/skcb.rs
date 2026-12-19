@@ -27,6 +27,7 @@ use crate::utils::packet::{Packet, TCP};
 pub const SND_RCV_BUF_SIZE: u16 = 10000;
 const DEFAULT_MSS: u16 = 536;
 const SYN_RETRY_LIMIT: u8 = 6;
+const MSS_SND_MIN: u16 = 48;
 
 /// the initial multiplier for the slow-start congestion control algorithm
 pub const INITIAL_CWND_FACTOR: u8 = 10;
@@ -179,6 +180,8 @@ impl Default for TCB {
     }
 }
 
+/// an RTT probe, which according to Karn's algorithm needs to distinguish between retransmissions
+/// such that a measurement isnt ambiguous
 #[derive(Debug, Clone, Copy)]
 pub enum LastSentSegment {
     Segment { seq_start: u32, sent: Instant },
@@ -599,10 +602,21 @@ impl SKCB {
         self.tcb.cwnd = self.tcb.ssthresh + self.tcb.snd_mss as u32 * 3;
         self.tcb.fast_recovery = true;
 
+        // set the RTT probe to retransmission
+        self.inner.tcb.rtt_probe = Some(LastSentSegment::Retransmission);
+
         Some(pay_len)
     }
 
-    /// this routine should be called when an ACK acknowledges outstanding data
+    pub fn set_mss(&mut self, seg: &Packet<TCP>) {
+        // If an MSS Option is not received at connection setup, TCP implementations MUST assume a default send MSS of 536 (576 - 40) for IPv4 or 1220 (1280 - 60) for IPv6 (MUST-15).
+        if let Some(mss) = seg.options().and_then(|opts| opts.mss) {
+            self.tcb.snd_mss = mss.max(MSS_SND_MIN);
+        }
+        self.tcb.cwnd = ((INITIAL_CWND_FACTOR as u16).saturating_mul(self.tcb.snd_mss)) as u32;
+    }
+
+    #[inline(always)]
     pub fn adjust_cwnd(&mut self, acked: u32) {
         if self.tcb.fast_recovery {
             debug_assert_eq!(
@@ -691,15 +705,25 @@ impl SKCB {
         // prepare a new RTT probe for RTO
         let seq_start = hdr.seq.get();
         let seg_len = payload.as_ref().map(|payload| payload.len()).unwrap_or(0) as u32;
-        let seq_end = seq_start.wrapping_add(seg_len + hdr.is_syn() as u32 + hdr.is_fin() as u32);
+        let seq_end = seq_start.wrapping_add(
+            seg_len
+                .wrapping_add(hdr.is_syn() as u32)
+                .wrapping_add(hdr.is_fin() as u32),
+        );
 
         // we only probe when we advance the sequence number
-        if seq_end > seq_start && self.inner.tcb.rtt_probe.is_none() {
+        if seq_gt(seq_end, seq_start) {
             trace!("new RTT probe");
-            self.inner.tcb.rtt_probe = Some(LastSentSegment::Segment {
-                seq_start,
-                sent: Instant::now(),
-            });
+
+            match self.inner.tcb.rtt_probe {
+                Some(LastSentSegment::Segment { .. }) => {}
+                _ => {
+                    self.inner.tcb.rtt_probe = Some(LastSentSegment::Segment {
+                        seq_start,
+                        sent: Instant::now(),
+                    });
+                }
+            }
 
             // make sure we dont overrwite an running rto
             if !self.tcb.rto_set {
