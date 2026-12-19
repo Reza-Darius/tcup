@@ -18,6 +18,7 @@ use crate::tcp::{
 use crate::utils::packet::{Packet, TCP};
 
 pub const WND_SIZE: u16 = SND_RCV_BUF_SIZE;
+const MSS_SND_MIN: u16 = 48;
 
 type Result<T> = std::result::Result<T, TCPError>;
 
@@ -28,7 +29,7 @@ pub async fn seg_handler(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
     // in synchronized states we can handle step 1 (seq check), step 2 (rst check) and step 3 (ack check)
     // right here
     if skcb.is_synchronized() {
-        if !skcb.check_acceptable_seq() {
+        if !skcb.seq_acceptable() {
             if !hdr.is_rst() {
                 skcb.send_ack().await?;
             }
@@ -118,7 +119,7 @@ pub async fn active_open(skcb: &mut SKCB, remote_addr: SocketAddrV4) -> Result<(
     // building SYN packet
     // SYN consumes 1 seq number!
     skcb.tcb.rcv_nxt = 0;
-    skcb.tcb.rcv_wnd = 0;
+    skcb.tcb.rcv_wnd = SND_RCV_BUF_SIZE;
 
     skcb.tcb.snd_una = skcb.tcb.iss;
     skcb.tcb.snd_nxt = skcb.tcb.iss + 1;
@@ -247,7 +248,7 @@ async fn syn_received(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
 
         // If an MSS Option is not received at connection setup, TCP implementations MUST assume a default send MSS of 536 (576 - 40) for IPv4 or 1220 (1280 - 60) for IPv6 (MUST-15).
         if let Some(mss) = seg.options().and_then(|opts| opts.mss) {
-            skcb.tcb.snd_mss = mss;
+            skcb.tcb.snd_mss = mss.max(MSS_SND_MIN);
         }
         skcb.tcb.cwnd = (INITIAL_CWND_FACTOR as u16 * skcb.tcb.snd_mss) as u32;
 
@@ -323,7 +324,7 @@ async fn syn_sent(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
 
     // If an MSS Option is not received at connection setup, TCP implementations MUST assume a default send MSS of 536 (576 - 40) for IPv4 or 1220 (1280 - 60) for IPv6 (MUST-15).
     if let Some(mss) = seg.options().and_then(|opts| opts.mss) {
-        skcb.tcb.snd_mss = mss;
+        skcb.tcb.snd_mss = mss.max(MSS_SND_MIN);
     }
     skcb.tcb.cwnd = (INITIAL_CWND_FACTOR as u16 * skcb.tcb.snd_mss) as u32;
 
@@ -467,7 +468,7 @@ async fn last_ack(skcb: &mut SKCB, _: Packet<TCP>) -> Result<()> {
     // TODO: handle inc ACKs, sender is done sending
     // TODO: account for sent FIN flag
     // waiting for our FIN to be ACKed before closing
-    if skcb.check_acceptable_ack() {
+    if skcb.ack_acceptable() {
         skcb.change_state(TCPState::Closed);
         Ok(())
     } else {
@@ -628,14 +629,18 @@ fn accept_data(skcb: &mut SKCB, seg_hdr: &TCPHdr, seg_payload: Option<TCPPayload
         // (RCV_NXT < SEG_SEQ), right now we just drop the packet
     }
 
-    // since this routine runs after check_seg() the only possible case left is seg_seq == rcv_next
+    // since this routine runs after seq_acceptable() the only possible case left is seg_seq == rcv_next
 
-    // segment is next expected data so we move the window
+    // segment is next expected data so we can move the window
     if let Some(ref seg_data) = seg_payload {
+        // the segment might carry data exceeding out window, in which case we trim it
+        // this also protects against a receive window of 0
+        let received_data = skcb.tcb.seg_len.min(skcb.tcb.rcv_wnd as u32);
         let rcv_nxt = skcb.tcb.rcv_nxt;
 
-        skcb.rcv_buf.insert(seg_data.as_bytes(), rcv_nxt);
-        skcb.tcb.rcv_nxt = rcv_nxt.wrapping_add(skcb.tcb.seg_len);
+        skcb.rcv_buf
+            .insert(&seg_data.as_bytes()[..received_data as usize], rcv_nxt);
+        skcb.tcb.rcv_nxt = rcv_nxt.wrapping_add(received_data);
         skcb.tcb.rcv_wnd = skcb.rcv_buf.available_cap();
 
         skcb.service_rcv_request();

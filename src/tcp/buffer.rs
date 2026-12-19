@@ -2,15 +2,14 @@ use std::collections::BTreeMap;
 
 use tracing::{debug, instrument, trace, warn};
 
-use crate::tcp::{error::TCPError, tcp_packet::TCP_SEG_MAX_SIZE};
+use crate::tcp::{error::TCPError};
 
 #[derive(Debug, Default)]
 pub struct SendBuf {
     data: Vec<u8>,
-    /// counter from the left side to track in-flight data
+    /// counter from the left side to track ACKd bytes
     /// this should correspond to snd_nxt - snd_una
     n_ackd: usize,
-    n_given_out: usize,
 }
 
 impl SendBuf {
@@ -18,7 +17,6 @@ impl SendBuf {
         SendBuf {
             data: Vec::with_capacity(cap),
             n_ackd: 0,
-            n_given_out: 0,
         }
     }
 
@@ -34,39 +32,19 @@ impl SendBuf {
         Ok(())
     }
 
-    /// retrieve N bytes of new data that hasnt been acknowledged yet
-    ///
-    /// never gives out more than TCP_SEG_MAX_SIZE bytes
+    /// retrieves len bytes of unackknowledged data starting at offset
     #[instrument(skip(self), fields(snb_buf_count = self.n_ackd))]
-    pub fn get_una_seg(&mut self, req_len: u32) -> Option<&[u8]> {
-        let len = usize::min(req_len as usize, TCP_SEG_MAX_SIZE);
-        if len == 0 || self.n_ackd == self.data.len() {
+    pub fn get(&self, offset: u32, len: u32) -> Option<&[u8]> {
+        if self.data.is_empty() {
             return None;
         }
 
-        let lo = self.n_ackd;
-        let hi = usize::min(lo + req_len as usize, self.data.len());
-
-        let out_slice = &self.data[lo..hi];
-
-        trace!(
-            snd_buf_len = self.data.len(),
-            "got {} bytes from send buffer",
-            out_slice.len()
-        );
-        Some(out_slice)
-    }
-
-    #[instrument(skip(self), fields(snb_buf_count = self.n_ackd))]
-    pub fn get(&mut self, offset: u32, len: u32) -> Option<&[u8]> {
-        let len = usize::min(req_len as usize, TCP_SEG_MAX_SIZE);
-        if len == 0 || self.n_ackd == self.data.len() {
+        if self.n_ackd as u32 + offset >= self.data.len() as u32 {
             return None;
-        }
+        };
 
-        let lo = self.n_ackd;
-        let hi = usize::min(lo + req_len as usize, self.data.len());
-
+        let lo = self.n_ackd + offset as usize;
+        let hi = (lo + len as usize).min(self.data.len()); // handle partial data at the end
         let out_slice = &self.data[lo..hi];
 
         trace!(
@@ -129,9 +107,13 @@ impl RecvBuf {
 
     pub fn insert(&mut self, data: impl Into<Vec<u8>>, seq: u32) {
         let data = data.into();
+        if data.is_empty() {
+            return
+        }
+
         let (new_size, overflow) = self.n_bytes.overflowing_add(data.len() as u32);
 
-        assert!(new_size < self.cap);
+        assert!(new_size <= self.cap);
         assert!(
             !overflow,
             "we cant have more than u32::max bytes inside the buffer"

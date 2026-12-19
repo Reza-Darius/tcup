@@ -13,7 +13,7 @@ use crate::tcp::TCPState::{Closing, LastAck};
 use crate::tcp::buffer::{RecvBuf, SendBuf};
 use crate::tcp::error::TCPError::{self};
 use crate::tcp::handler::seg_handler;
-use crate::tcp::tcp_packet::{TCP_HDR_MINSIZE, TCP_HDR_OFFSET, TCPPayload};
+use crate::tcp::tcp_packet::{TCP_HDR_MINSIZE, TCP_HDR_OFFSET, TCP_SEG_MAX_SIZE, TCPPayload};
 use crate::tcp::timer::{CONNECTION_LIFETIME_LIMIT, MSL, TCPTimerCBHandle, TimerKind};
 use crate::tcp::{
     opts::TCPOpts,
@@ -436,17 +436,6 @@ impl SKCB {
         }
     }
 
-    /// gets the amount of new bytes that can be sent
-    pub(super) fn usable_window(&self) -> u32 {
-        // SND_NXT - SND_UNA
-        let in_flight = self.tcb.snd_nxt.wrapping_sub(self.tcb.snd_una);
-
-        // MIN(CWND, SND_WND)
-        let wnd = self.tcb.cwnd.min(self.tcb.snd_wnd as u32);
-
-        wnd.saturating_sub(in_flight)
-    }
-
     pub(super) fn is_synchronized(&self) -> bool {
         !matches!(
             self.status,
@@ -454,26 +443,56 @@ impl SKCB {
         )
     }
 
-    /// checks the snd buffer for data to send
+    /// calculates the effective MSS for sending data
     ///
-    /// pass the size of the lenght of TCP options for the correct offset
-    fn check_snd_data(&mut self, opt_len: usize) -> Option<TCPPayload> {
+    /// https://www.rfc-editor.org/rfc/rfc9293.html#name-maximum-segment-size-option
+    fn eff_mss(&self, opt_len: u16) -> u16 {
+        // this cant underflow because we impose a minimum MSS of 48 bytes (from linux kernel)
+
+        u16::min(self.tcb.snd_mss, TCP_SEG_MAX_SIZE as u16) - opt_len
+    }
+
+    /// retrieves new data from the send buffer
+    ///
+    /// returns None if the send buffer is empty or the maximum possible data is in flight
+    fn new_seg(&mut self, opt_len: u16) -> Option<TCPPayload> {
         if !matches!(self.status, TCPState::Established | TCPState::CloseWait) {
             return None;
         }
 
-        let n_send_bytes = self
-            .usable_window()
-            .min(self.tcb.snd_mss as u32)
-            .saturating_sub(opt_len as u32);
-        if n_send_bytes == 0 {
+        // -- calculate the usable window
+
+        let mss = self.eff_mss(opt_len);
+
+        // SND_NXT - SND_UNA
+        let in_flight = self.tcb.snd_nxt.wrapping_sub(self.tcb.snd_una);
+
+        // MIN(CWND, SND_WND) - in_flight
+        let mut usable_wnd = self
+            .tcb
+            .cwnd
+            .min(self.tcb.snd_wnd as u32)
+            .saturating_sub(in_flight);
+
+        usable_wnd = usable_wnd.min(mss as u32); // floor to MSS
+
+        if usable_wnd == 0 {
             return None;
         }
 
-        let data = self.snd_buf.get_una_seg(n_send_bytes)?;
-        let offset = TCP_HDR_OFFSET + TCP_HDR_MINSIZE + opt_len;
+        let data = self.snd_buf.get(in_flight, usable_wnd)?;
+        let packet_offset = TCP_HDR_OFFSET + TCP_HDR_MINSIZE + opt_len as usize;
 
-        Some(TCPPayload::from_slice(data, offset))
+        Some(TCPPayload::from_slice(data, packet_offset))
+    }
+
+    /// retrieves a MSS sized payload of the oldest unacknowledged data from the send buffer
+    fn old_seg(&mut self, opt_len: u16) -> Option<TCPPayload> {
+        let mss = self.eff_mss(opt_len);
+        let data = self.snd_buf.get(0, mss as u32)?;
+        let packet_offset = TCP_HDR_OFFSET + TCP_HDR_MINSIZE + opt_len as usize;
+
+        Some(TCPPayload::from_slice(data, packet_offset))
     }
 
     /// updates the control block with a new segment
@@ -543,27 +562,15 @@ impl SKCB {
             return None;
         }
 
-        if !(self.tcb.last_rcvd_ack.1 > 3 && self.outstanding_data()) {
+        if self.tcb.last_rcvd_ack.1 < 3 {
             return None;
         }
 
         // --- retransmit missing segment
 
-        let req_len = u32::min(
-            self.tcb.snd_mss as u32,
-            self.tcb.snd_nxt.wrapping_sub(self.tcb.snd_una),
-        );
-
-        let seq_offset = self.tcb.seg_ack.wrapping_sub(self.tcb.snd_una);
-        let pay = self
-            .snd_buf
-            .get_una_seg(req_len + seq_offset)
-            .map(|pay| &pay[seq_offset as usize..])
-            .expect("we have outstanding data so this cant be empty");
+        let pay = self.old_seg(0)?;
         let pay_len = pay.len() as u32;
 
-        let offset = TCP_HDR_OFFSET + TCP_HDR_MINSIZE;
-        let payload = TCPPayload::from_slice(pay, offset);
         let con = self.con();
 
         let mut hdr = self.hdr_template();
@@ -575,7 +582,7 @@ impl SKCB {
             con.remote_ip,
             hdr,
             TCPOpts::default(),
-            Some(payload),
+            Some(pay),
         );
         self.out_chan.send(packet.into()).await;
 
@@ -612,26 +619,10 @@ impl SKCB {
         }
     }
 
-    pub fn outstanding_data(&self) -> bool {
-        seq_gt(self.tcb.snd_nxt, self.tcb.snd_una)
-    }
-
     pub(super) async fn retransmit(&mut self) -> Result<()> {
         let con = self.con();
         let mut hdr = self.hdr_template();
-
-        // get a payload
-        let seg_len = self
-            .tcb
-            .snd_nxt
-            .wrapping_sub(self.tcb.snd_una)
-            .min(self.tcb.snd_mss as u32);
-
-        let offset = TCP_HDR_OFFSET + TCP_HDR_MINSIZE;
-        let payload = self
-            .snd_buf
-            .get_una_seg(seg_len)
-            .map(|data| TCPPayload::from_slice(data, offset));
+        let payload = self.old_seg(0);
 
         debug_assert!({
             if matches!(self.status, TCPState::Established) {
@@ -657,9 +648,14 @@ impl SKCB {
                 hdr.set_ack();
             }
             TCPState::Listen | TCPState::Closed => {
-                return Err(SKCBError("retransmit called in LISTEN state".into()));
+                return Err(SKCBError(
+                    "retransmit called in LISTEN or CLOSED state".into(),
+                ));
             }
-            _ => {}
+            _ => {
+                // in synchronized states we always set ACK
+                hdr.set_ack();
+            }
         }
 
         hdr.seq = seq_start.into();
@@ -726,7 +722,7 @@ impl SKCB {
     /// can also serve as challenge ack
     pub(super) async fn send_ack(&mut self) -> Result<()> {
         let mut tcp_hdr = self.hdr_template();
-        let payload = self.check_snd_data(0);
+        let payload = self.new_seg(0);
 
         tcp_hdr.set_ack();
         self.output(tcp_hdr, TCPOpts::default(), payload).await
@@ -738,7 +734,7 @@ impl SKCB {
     pub(super) async fn try_send_data(&mut self) -> Result<usize> {
         debug_assert_matches!(self.status, TCPState::Established | TCPState::CloseWait);
 
-        let Some(payload) = self.check_snd_data(0) else {
+        let Some(payload) = self.new_seg(0) else {
             return Ok(0);
         };
 
@@ -753,7 +749,7 @@ impl SKCB {
 
     pub(super) async fn send_fin(&mut self) -> Result<()> {
         let mut tcp_hdr = self.hdr_template();
-        let payload = self.check_snd_data(0);
+        let payload = self.new_seg(0);
 
         // FIN takes one seq number
         self.tcb.snd_nxt = self.tcb.snd_nxt.wrapping_add(1);
@@ -764,7 +760,7 @@ impl SKCB {
 
     pub(super) async fn send_fin_ack(&mut self) -> Result<()> {
         let mut tcp_hdr = self.hdr_template();
-        let payload = self.check_snd_data(0);
+        let payload = self.new_seg(0);
 
         // FIN takes one seq number
         self.tcb.snd_nxt = self.tcb.snd_nxt.wrapping_add(1);
@@ -786,7 +782,7 @@ impl SKCB {
                 tcp_hdr.seq = self.tcb.seg_ack.into();
             }
             _ => {
-                if self.check_acceptable_ack() {
+                if self.ack_acceptable() {
                     tcp_hdr.seq = tcp_hdr.ack;
                 } else {
                     tcp_hdr.seq = 0.into();
@@ -802,7 +798,7 @@ impl SKCB {
     /// checks for acceptable ACK
     ///
     /// SND_UNA < SEG_ACK <= SND_NXT
-    pub(super) fn check_acceptable_ack(&self) -> bool {
+    pub(super) fn ack_acceptable(&self) -> bool {
         let inner = &self.inner;
 
         seq_lt(inner.tcb.snd_una, inner.tcb.seg_ack)
@@ -810,7 +806,7 @@ impl SKCB {
     }
 
     /// checks for acceptable segment, i.e a segment that respects our receive window
-    pub(super) fn check_acceptable_seq(&self) -> bool {
+    pub(super) fn seq_acceptable(&self) -> bool {
         match self.status {
             TCPState::Listen | TCPState::SynSent => {
                 panic!("seg check triggered in unacceptable state")
