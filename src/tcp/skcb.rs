@@ -438,22 +438,13 @@ impl SKCB {
 
     /// gets the amount of new bytes that can be sent
     pub(super) fn usable_window(&self) -> u32 {
-        // send window: SND_UNA + SND_WND - SND_NXT
-        let snd_wnd = self
-            .tcb
-            .snd_una
-            .wrapping_add(self.tcb.snd_wnd as u32)
-            .wrapping_sub(self.tcb.snd_nxt);
+        // SND_NXT - SND_UNA
+        let in_flight = self.tcb.snd_nxt.wrapping_sub(self.tcb.snd_una);
 
-        // congestion window: SND_UNA + CWND - SND_NXT
-        let cwnd = self
-            .tcb
-            .snd_una
-            .wrapping_add(self.tcb.cwnd)
-            .wrapping_sub(self.tcb.snd_nxt);
+        // MIN(CWND, SND_WND)
+        let wnd = self.tcb.cwnd.min(self.tcb.snd_wnd as u32);
 
-        trace!(snd_wnd, cwnd, "usable window");
-        u32::min(snd_wnd, cwnd)
+        wnd.saturating_sub(in_flight)
     }
 
     pub(super) fn is_synchronized(&self) -> bool {
@@ -637,15 +628,18 @@ impl SKCB {
             .min(self.tcb.snd_mss as u32);
 
         let offset = TCP_HDR_OFFSET + TCP_HDR_MINSIZE;
-        let Some(payload) = self
+        let payload = self
             .snd_buf
             .get_una_seg(seg_len)
-            .map(|data| TCPPayload::from_slice(data, offset))
-        else {
-            return Err(TCPError::SocketError(
-                "retransmit called with empty send buffer".to_string(),
-            ));
-        };
+            .map(|data| TCPPayload::from_slice(data, offset));
+
+        debug_assert!({
+            if matches!(self.status, TCPState::Established) {
+                payload.is_some()
+            } else {
+                true
+            }
+        });
 
         let seq_start = self.tcb.snd_una;
 
@@ -677,7 +671,7 @@ impl SKCB {
             con.remote_ip,
             hdr,
             TCPOpts::default(),
-            Some(payload),
+            payload,
         );
 
         debug!(%hdr, "retransmitting packet"); // this prints incomplete information about the header but thats fine

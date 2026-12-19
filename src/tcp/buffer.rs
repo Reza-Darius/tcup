@@ -10,6 +10,7 @@ pub struct SendBuf {
     /// counter from the left side to track in-flight data
     /// this should correspond to snd_nxt - snd_una
     n_ackd: usize,
+    n_given_out: usize,
 }
 
 impl SendBuf {
@@ -17,6 +18,7 @@ impl SendBuf {
         SendBuf {
             data: Vec::with_capacity(cap),
             n_ackd: 0,
+            n_given_out: 0,
         }
     }
 
@@ -37,6 +39,26 @@ impl SendBuf {
     /// never gives out more than TCP_SEG_MAX_SIZE bytes
     #[instrument(skip(self), fields(snb_buf_count = self.n_ackd))]
     pub fn get_una_seg(&mut self, req_len: u32) -> Option<&[u8]> {
+        let len = usize::min(req_len as usize, TCP_SEG_MAX_SIZE);
+        if len == 0 || self.n_ackd == self.data.len() {
+            return None;
+        }
+
+        let lo = self.n_ackd;
+        let hi = usize::min(lo + req_len as usize, self.data.len());
+
+        let out_slice = &self.data[lo..hi];
+
+        trace!(
+            snd_buf_len = self.data.len(),
+            "got {} bytes from send buffer",
+            out_slice.len()
+        );
+        Some(out_slice)
+    }
+
+    #[instrument(skip(self), fields(snb_buf_count = self.n_ackd))]
+    pub fn get(&mut self, offset: u32, len: u32) -> Option<&[u8]> {
         let len = usize::min(req_len as usize, TCP_SEG_MAX_SIZE);
         if len == 0 || self.n_ackd == self.data.len() {
             return None;
