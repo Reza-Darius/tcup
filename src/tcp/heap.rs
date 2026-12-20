@@ -5,20 +5,12 @@ pub struct MinHeap<T> {
 
 impl<T> MinHeap<T>
 where
-    T: Ord + Sized + Send + 'static,
+    T: Ord,
 {
     pub fn new(cap: usize) -> Self {
         Self {
             data: Vec::with_capacity(cap),
         }
-    }
-
-    pub fn from<const N: usize>(arr: [T; N]) -> Self {
-        let mut heap = MinHeap {
-            data: Vec::from(arr),
-        };
-        heap.build_min_heap();
-        heap
     }
 
     pub fn insert(&mut self, elem: T) {
@@ -38,11 +30,9 @@ where
         if self.data.is_empty() {
             return None;
         }
-        let last_elem = self.data.len() - 1;
 
-        self.data.swap(0, last_elem);
-        let min = self.data.remove(last_elem);
-
+        // pop idx 0, replace it with last element, then heapify
+        let min = self.data.swap_remove(0);
         self.min_heapify(0);
 
         Some(min)
@@ -101,6 +91,30 @@ where
                 break;
             }
         }
+    }
+}
+
+impl<const N: usize, T> From<[T; N]> for MinHeap<T>
+where
+    T: Ord,
+{
+    fn from(value: [T; N]) -> Self {
+        let mut heap = MinHeap {
+            data: Vec::from(value),
+        };
+        heap.build_min_heap();
+        heap
+    }
+}
+
+impl<T> From<Vec<T>> for MinHeap<T>
+where
+    T: Ord,
+{
+    fn from(value: Vec<T>) -> Self {
+        let mut heap = MinHeap { data: value };
+        heap.build_min_heap();
+        heap
     }
 }
 

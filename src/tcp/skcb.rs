@@ -516,6 +516,7 @@ impl SKCB {
         }
     }
 
+    /// checks for duplicate ACK and increments the counter, returns true if it is a duplicate
     pub fn dup_ack(&mut self) -> bool {
         //     DUPLICATE ACKNOWLEDGMENT: An acknowledgment is considered a
         // "duplicate" in the following algorithms when (a) the receiver of
@@ -588,8 +589,15 @@ impl SKCB {
     }
 
     /// checks to see if we need to do a fast retransmit, if so returns the amount of bytes sent
+    ///
+    /// call this routine only if we dont advance the window
     pub async fn fast_recovery(&mut self) -> Option<u32> {
+        if !self.dup_ack() {
+            return None;
+        }
+
         if self.tcb.dup_ack_cnt > 3 {
+            // inflate window when in fast recovery
             self.tcb.cwnd += self.tcb.snd_mss as u32;
             return None;
         }
@@ -744,6 +752,7 @@ impl SKCB {
         if seq_gt(seq_end, seq_start) {
             trace!("new RTT probe");
 
+            // we only set a new probe when we dont have a non-retransmission probe going
             match self.inner.tcb.rtt_probe {
                 Some(LastSentSegment::Segment { .. }) => {}
                 _ => {
@@ -764,7 +773,7 @@ impl SKCB {
             self.tcb.syn_retries += 1;
         }
 
-        // advance window
+        // advance send window
         self.tcb.snd_nxt = seq_end;
 
         let packet = Packet::<TCP>::new(con.local_ip, con.remote_ip, hdr, opts, payload);

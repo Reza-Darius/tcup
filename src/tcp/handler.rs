@@ -575,7 +575,7 @@ async fn check_ack(skcb: &mut SKCB) -> Result<bool> {
     };
 
     // if we dont ACK new data we have to deal with duplicate ACKs
-    if !ackd && skcb.dup_ack() {
+    if !ackd {
         skcb.fast_recovery().await;
     }
 
