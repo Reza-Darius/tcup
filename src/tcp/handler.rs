@@ -7,7 +7,7 @@ use tracing::trace;
 use super::error::TCPError;
 use crate::tcp::error::TCPError::HandlerError;
 use crate::tcp::seq::*;
-use crate::tcp::skcb::{INITIAL_CWND_FACTOR, SND_RCV_BUF_SIZE};
+use crate::tcp::skcb::SND_RCV_BUF_SIZE;
 use crate::tcp::tcp_packet::{TCP_HDR_MINSIZE, TCP_SEG_MAX_SIZE, TCPPayload};
 use crate::tcp::timer::{FIN_TIMEOUT, TimerKind};
 use crate::tcp::{
@@ -22,7 +22,7 @@ pub const WND_SIZE: u16 = SND_RCV_BUF_SIZE;
 type Result<T> = std::result::Result<T, TCPError>;
 
 /// dispatch the correct handler for a segment event
-pub async fn seg_handler(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
+pub async fn handle_seg(skcb: &mut SKCB, seg: Packet<TCP>) -> Result<()> {
     let hdr = seg.hdr();
 
     // in synchronized states we can handle step 1 (seq check), step 2 (rst check) and step 3 (ack check)
@@ -575,7 +575,7 @@ async fn check_ack(skcb: &mut SKCB) -> Result<bool> {
     };
 
     // if we dont ACK new data we have to deal with duplicate ACKs
-    if !ackd {
+    if !ackd && skcb.dup_ack() {
         skcb.fast_recovery().await;
     }
 

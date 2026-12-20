@@ -12,7 +12,7 @@ use crate::tcp::TCPError::{ChannelError, SKCBError};
 use crate::tcp::TCPState::{Closing, LastAck};
 use crate::tcp::buffer::{RecvBuf, SendBuf};
 use crate::tcp::error::TCPError::{self};
-use crate::tcp::handler::seg_handler;
+use crate::tcp::handler::handle_seg;
 use crate::tcp::tcp_packet::{TCP_HDR_MINSIZE, TCP_HDR_OFFSET, TCP_SEG_MAX_SIZE, TCPPayload};
 use crate::tcp::timer::{CONNECTION_LIFETIME_LIMIT, MSL, TCPTimerCBHandle, TimerKind};
 use crate::tcp::{
@@ -109,9 +109,8 @@ pub struct TCB {
     pub ssthresh: u32,
     /// the SEQ of the last retransmission
     pub last_rt_seq: u32,
-    /// the received ACK and the amount of times we've seen it
-    pub last_rcvd_ack: (u32, u8),
-    pub fast_recovery: bool,
+    /// counts duplicate acks through dup_ack(), when the counter reaches 3 we execute the fast_recovery() routine
+    pub dup_ack_cnt: u8,
 
     /// next byte to receive, incrementing this is equivalent to ACKing data in the response
     pub rcv_nxt: u32,
@@ -131,6 +130,7 @@ pub struct TCB {
     pub seg_len: u32,
     /// advertised window of the current segment
     pub seg_wnd: u16,
+    pub seg_hdr: TCPHdr,
 
     pub rcv_opts: TCPOpts,
 
@@ -159,8 +159,7 @@ impl Default for TCB {
             cwnd: DEFAULT_MSS as u32 * INITIAL_CWND_FACTOR as u32,
             ssthresh: u16::MAX as u32,
             last_rt_seq: Default::default(),
-            last_rcvd_ack: Default::default(),
-            fast_recovery: false,
+            dup_ack_cnt: Default::default(),
             rcv_nxt: Default::default(),
             rcv_wnd: SND_RCV_BUF_SIZE,
             iss: Default::default(),
@@ -169,6 +168,7 @@ impl Default for TCB {
             seg_ack: Default::default(),
             seg_len: Default::default(),
             seg_wnd: Default::default(),
+            seg_hdr: TCPHdr::default(),
             rcv_opts: Default::default(),
             rtt_probe: Default::default(),
             rto: Default::default(),
@@ -298,7 +298,7 @@ impl SKCB {
                 // TODO: make sure this works with pipelining:
                 // we have to remember the first seq of a series of retransmissted packets
 
-                // adjust congestion window
+                // enter slow start congestion window
                 // if we retransmit a segment for the first time we update ssthresh
                 if self.tcb.last_rt_seq != self.tcb.snd_una {
                     let flight_size = self.tcb.snd_nxt.wrapping_sub(self.tcb.snd_una);
@@ -306,6 +306,7 @@ impl SKCB {
                 }
                 self.tcb.cwnd = self.tcb.snd_mss as u32;
                 self.tcb.last_rt_seq = self.tcb.snd_una;
+                self.tcb.dup_ack_cnt = 0;
 
                 self.retransmit().await?;
                 self.tcb.rto.backoff();
@@ -336,7 +337,7 @@ impl SKCB {
                 }
 
                 self.update_tcb(&packet);
-                seg_handler(self, packet).await?;
+                handle_seg(self, packet).await?;
             }
             SKCBMessage::Receive { resp } => {
                 if self.tcb.shutdown_init {
@@ -489,10 +490,10 @@ impl SKCB {
         Some(TCPPayload::from_slice(data, packet_offset))
     }
 
-    /// retrieves a MSS sized payload of the oldest unacknowledged data from the send buffer
-    fn old_seg(&mut self, opt_len: u16) -> Option<TCPPayload> {
+    /// retrieves an at most MSS sized payload of the oldest unacknowledged data from the send buffer
+    fn old_seg(&mut self, opt_len: u16, req_len: u32) -> Option<TCPPayload> {
         let mss = self.eff_mss(opt_len);
-        let data = self.snd_buf.get(0, mss as u32)?;
+        let data = self.snd_buf.get(0, req_len.min(mss as u32))?;
         let packet_offset = TCP_HDR_OFFSET + TCP_HDR_MINSIZE + opt_len as usize;
 
         Some(TCPPayload::from_slice(data, packet_offset))
@@ -508,15 +509,39 @@ impl SKCB {
         tcb.seg_ack = tcp_hdr.ack.get();
         tcb.seg_wnd = tcp_hdr.win_size.get();
         tcb.seg_len = ip_hdr.tot_len() as u32 - ip_hdr.len() as u32 - tcp_hdr.len() as u32;
+        tcb.seg_hdr = tcp_hdr;
 
         if tcp_hdr.is_syn() || tcp_hdr.is_fin() {
             tcb.seg_len += 1;
         }
+    }
 
-        if tcb.last_rcvd_ack.0 == tcb.seg_ack {
-            tcb.last_rcvd_ack.1 += 1;
+    pub fn dup_ack(&mut self) -> bool {
+        //     DUPLICATE ACKNOWLEDGMENT: An acknowledgment is considered a
+        // "duplicate" in the following algorithms when (a) the receiver of
+        // the ACK has outstanding data, (b) the incoming acknowledgment
+        // carries no data, (c) the SYN and FIN bits are both off, (d) the
+        // acknowledgment number is equal to the greatest acknowledgment
+        // received on the given connection (TCP.UNA from [RFC793]) and (e)
+        // the advertised window in the incoming acknowledgment equals the
+        // advertised window in the last incoming acknowledgment.
+
+        let hdr = self.tcb.seg_hdr;
+        let tcb = &mut self.inner.tcb;
+        let outstanding_data = seq_gt(tcb.snd_nxt, tcb.snd_una);
+
+        if tcb.snd_una == tcb.seg_ack // R.I.P. branch predictor
+            && outstanding_data
+            && !hdr.is_syn()
+            && !hdr.is_fin()
+            && tcb.seg_len == 0
+            && tcb.seg_wnd == tcb.snd_wnd
+        {
+            trace!("dup ACK detected");
+            tcb.dup_ack_cnt = tcb.dup_ack_cnt.saturating_add(1);
+            true
         } else {
-            tcb.last_rcvd_ack = (tcb.seg_ack, 0);
+            false
         }
     }
 
@@ -564,18 +589,19 @@ impl SKCB {
 
     /// checks to see if we need to do a fast retransmit, if so returns the amount of bytes sent
     pub async fn fast_recovery(&mut self) -> Option<u32> {
-        if self.tcb.fast_recovery {
+        if self.tcb.dup_ack_cnt > 3 {
             self.tcb.cwnd += self.tcb.snd_mss as u32;
             return None;
         }
 
-        if self.tcb.last_rcvd_ack.1 < 3 {
+        if self.tcb.dup_ack_cnt < 3 {
             return None;
         }
 
         // --- retransmit missing segment
 
-        let pay = self.old_seg(0)?;
+        let bytes_to_send = self.tcb.snd_nxt.wrapping_sub(self.tcb.snd_una);
+        let pay = self.old_seg(0, bytes_to_send)?;
         let pay_len = pay.len() as u32;
 
         let con = self.con();
@@ -600,7 +626,6 @@ impl SKCB {
         self.tcb.ssthresh = u32::max(flight_size / 2, self.tcb.snd_mss as u32 * 2);
         // fast recovery: cwnd = ssthresh + MSS * 3
         self.tcb.cwnd = self.tcb.ssthresh + self.tcb.snd_mss as u32 * 3;
-        self.tcb.fast_recovery = true;
 
         // set the RTT probe to retransmission
         self.inner.tcb.rtt_probe = Some(LastSentSegment::Retransmission);
@@ -616,18 +641,18 @@ impl SKCB {
         self.tcb.cwnd = ((INITIAL_CWND_FACTOR as u16).saturating_mul(self.tcb.snd_mss)) as u32;
     }
 
+    /// only call this routine when new data gets ACKd
     #[inline(always)]
     pub fn adjust_cwnd(&mut self, acked: u32) {
-        if self.tcb.fast_recovery {
-            debug_assert_eq!(
-                self.tcb.last_rcvd_ack.1, 0,
-                "we deflate when seeing a new ACK"
-            );
+        if self.tcb.dup_ack_cnt >= 3 {
+            trace!("deflating CWND");
 
             self.tcb.cwnd = self.tcb.ssthresh;
-            self.tcb.fast_recovery = false;
+            self.tcb.dup_ack_cnt = 0;
             return;
         }
+
+        self.tcb.dup_ack_cnt = 0; // since we advanced the window, we reset the dup ack counter
 
         if self.tcb.cwnd <= self.tcb.ssthresh {
             self.tcb.cwnd += u32::min(acked, self.tcb.snd_mss as u32); // slow start
@@ -640,28 +665,23 @@ impl SKCB {
     pub(super) async fn retransmit(&mut self) -> Result<()> {
         let con = self.con();
         let mut hdr = self.hdr_template();
-        let payload = self.old_seg(0);
-
-        debug_assert!({
-            if matches!(self.status, TCPState::Established) {
-                payload.is_some()
-            } else {
-                true
-            }
-        });
+        let mut bytes_to_send = self.tcb.snd_nxt.wrapping_sub(self.tcb.snd_una);
 
         let seq_start = self.tcb.snd_una;
 
         match self.status {
             TCPState::SynSent => {
                 hdr.set_syn();
+                bytes_to_send -= 1;
                 self.tcb.syn_retries += 1;
             }
             TCPState::SynReceived => {
+                bytes_to_send -= 1;
                 hdr.set_syn();
                 hdr.set_ack();
             }
             TCPState::FinWait1 | Closing | LastAck => {
+                bytes_to_send -= 1;
                 hdr.set_fin();
                 hdr.set_ack();
             }
@@ -676,7 +696,16 @@ impl SKCB {
             }
         }
 
+        let payload = self.old_seg(0, bytes_to_send);
         hdr.seq = seq_start.into();
+
+        debug_assert!({
+            if matches!(self.status, TCPState::Established) {
+                payload.is_some()
+            } else {
+                true
+            }
+        });
 
         self.inner.tcb.rtt_probe = Some(LastSentSegment::Retransmission);
 

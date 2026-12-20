@@ -7,7 +7,7 @@ use crate::{
         transport::{TCPServiceV1, TransportService},
     },
     tap::device::TAPDeviceOptions,
-    tcp::socket::{SocketServiceCall, SocketUserHandle},
+    tcp::socket::{SocketCall, SocketUserHandle},
     utils::packet::{ETH, IP, Packet},
 };
 use anyhow::Result;
@@ -32,7 +32,7 @@ pub async fn init(
 /// A handle to a running TCup server used to request transport services
 #[derive(Debug, Clone)]
 pub struct TCup {
-    sender: Sender<SocketServiceCall>,
+    sender: Sender<SocketCall>,
 }
 
 impl TCup {
@@ -44,7 +44,7 @@ impl TCup {
     ) -> Result<SocketUserHandle> {
         let (tx, rx) = oneshot::channel();
         self.sender
-            .send(SocketServiceCall::Connect {
+            .send(SocketCall::Connect {
                 local_addr,
                 remote_addr,
                 resp: tx,
@@ -58,7 +58,7 @@ impl TCup {
     pub async fn listen(&self, addr: SocketAddrV4) -> Result<SocketUserHandle> {
         let (tx, rx) = oneshot::channel();
         self.sender
-            .send(SocketServiceCall::Listen {
+            .send(SocketCall::Listen {
                 listen_addr: addr,
                 resp: tx,
             })
@@ -75,7 +75,7 @@ struct TCupServer {
     arp_svc: ARPServiceHandle,
     trans_svc: TCPServiceV1,
 
-    user_chan: Receiver<SocketServiceCall>,
+    user_chan: Receiver<SocketCall>,
 }
 
 impl TCupServer {
@@ -83,7 +83,7 @@ impl TCupServer {
         if_name: impl Into<String>,
         if_addr: (Ipv4Addr, u8),
         virt_addr: SocketAddrV4,
-        rx: Receiver<SocketServiceCall>,
+        rx: Receiver<SocketCall>,
     ) -> Result<Self> {
         let tap = TAPServiceHandle::new(
             if_name,

@@ -232,7 +232,7 @@ impl TCPCon {
 ///
 /// data transfer between user and socket is handled by SKCBMessages below
 #[derive(Debug)]
-pub enum SocketServiceCall {
+pub enum SocketCall {
     Connect {
         local_addr: Ipv4Addr,
         remote_addr: SocketAddrV4,
@@ -248,7 +248,7 @@ pub enum SocketServiceCall {
     Segment(Packet<TCP>),
 }
 
-impl std::fmt::Display for SocketServiceCall {
+impl std::fmt::Display for SocketCall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Connect { remote_addr, .. } => {
@@ -266,9 +266,9 @@ impl std::fmt::Display for SocketServiceCall {
         }
     }
 }
-impl From<Packet<TCP>> for SocketServiceCall {
+impl From<Packet<TCP>> for SocketCall {
     fn from(value: Packet<TCP>) -> Self {
-        SocketServiceCall::Segment(value)
+        SocketCall::Segment(value)
     }
 }
 

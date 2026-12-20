@@ -12,7 +12,7 @@ use crate::{
     tcp::{
         TCPError, TCPState, TCPTimerServiceHandle,
         socket::{
-            SocketInternalHandle, SocketServiceCall, SocketUserHandle, TCPCon, no_socket_found,
+            SocketInternalHandle, SocketCall, SocketUserHandle, TCPCon, no_socket_found,
         },
     },
     utils::packet::{Packet, TCP},
@@ -25,7 +25,7 @@ pub trait TransportService {
 
     fn service_request(
         &mut self,
-        call: SocketServiceCall,
+        call: SocketCall,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
@@ -51,14 +51,14 @@ impl TransportService for TCPServiceV1 {
     type Error = TCPError;
 
     #[instrument(skip_all fields(call = %call))]
-    async fn service_request(&mut self, call: SocketServiceCall) -> Result<(), TCPError> {
+    async fn service_request(&mut self, call: SocketCall) -> Result<(), TCPError> {
         match call {
-            SocketServiceCall::Connect {
+            SocketCall::Connect {
                 local_addr,
                 remote_addr,
                 resp,
             } => self.new_connect(local_addr, remote_addr, resp).await,
-            SocketServiceCall::Listen { listen_addr, resp } => {
+            SocketCall::Listen { listen_addr, resp } => {
                 let handle = self.new_listen(listen_addr).await;
                 let key: Option<usize> = if let Ok(ref h) = handle {
                     Some(h.1)
@@ -75,9 +75,9 @@ impl TransportService for TCPServiceV1 {
                 };
                 Ok(())
             }
-            SocketServiceCall::Close { socket_key: _ } => todo!(),
+            SocketCall::Close { socket_key: _ } => todo!(),
 
-            SocketServiceCall::Segment(packet) => self.service_segment(packet).await,
+            SocketCall::Segment(packet) => self.service_segment(packet).await,
         }
     }
 }

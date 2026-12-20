@@ -99,3 +99,9 @@ impl PacketType for TCP {}
 #[derive(Debug, Clone, Copy)]
 pub struct ICMP;
 impl PacketType for ICMP {}
+
+pub trait NetworkService<P> {
+    type Error;
+
+    fn service(&self, packet: P) -> impl Future<Output = Result<(), Self::Error>> + Send;
+}
